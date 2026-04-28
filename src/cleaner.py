@@ -3,21 +3,18 @@ Main Cleaner Orchestrator for the Hybrid Intelligent Dataset Cleaner.
 Coordinates all cleaning stages: Profiling → Rules → ML → DL → Output.
 """
 
-import os
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass, field
 from datetime import datetime
 
 import pandas as pd
-import numpy as np
 
 from .utils import (
-    get_logger, load_dataset, save_dataset, validate_dataframe,
-    REPORTS_DIR, DATA_DIR
+    get_logger, load_dataset, save_dataset, REPORTS_DIR
 )
 from .profiler import DataProfiler, DatasetProfile
-from .rule_engine import RuleEngine, RuleEngineResult, CleaningAction
+from .rule_engine import RuleEngine, CleaningAction
 from .classical_ml import ClassicalMLCleaner
 from .deep_learning import DeepAnomalyDetector
 from .validator import DataValidator, ValidationResult
@@ -55,7 +52,7 @@ class CleaningResult:
 class HybridCleaner:
     """
     Main orchestrator that coordinates all cleaning stages.
-    
+
     Pipeline:
     1. Data Profiling (statistics only)
     2. Rule Engine (safety & formatting)
@@ -63,7 +60,7 @@ class HybridCleaner:
     4. Deep Learning (pattern & anomaly detection)
     5. Final Output (cleaned data + report)
     """
-    
+
     def __init__(
         self,
         config: Optional[Dict[str, Any]] = None,
@@ -71,7 +68,7 @@ class HybridCleaner:
     ):
         """
         Initialize the hybrid cleaner.
-        
+
         Args:
             config: Configuration overrides
             output_dir: Directory for output files
@@ -80,7 +77,7 @@ class HybridCleaner:
         self.config = config or {}
         self.output_dir = output_dir or REPORTS_DIR
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        
+
         # Initialize components
         self.profiler = DataProfiler()
         self.rule_engine = RuleEngine(self.config.get('rules', {}))
@@ -90,7 +87,7 @@ class HybridCleaner:
         )
         self.validator = DataValidator(self.config.get('validation', {}))
         self.reporter = ReportGenerator(output_dir=self.output_dir)
-        
+
         # Configuration
         self.apply_rules = self.config.get('apply_rules', True)
         self.apply_ml = self.config.get('apply_ml', True)
@@ -98,75 +95,75 @@ class HybridCleaner:
         self.apply_validation = self.config.get('apply_validation', True)
         self.generate_report = self.config.get('generate_report', True)
         self.remove_outlier_flag = self.config.get('remove_outlier_flag', True)
-        
+
         # Tracking
         self.all_actions: List[CleaningAction] = []
         self.validation_result: Optional[ValidationResult] = None
-    
+
     def clean_file(
-        self, 
+        self,
         input_path: str,
         output_name: Optional[str] = None
     ) -> CleaningResult:
         """
         Clean a dataset file and produce cleaned outputs.
-        
+
         Args:
             input_path: Path to input CSV or Excel file
             output_name: Base name for output files (optional)
-            
+
         Returns:
             CleaningResult with all processing details
         """
         start_time = datetime.now()
-        input_path = Path(input_path)
-        
+        input_file = Path(input_path)
+
         self.logger.info("=" * 60)
         self.logger.info("[bold magenta]HYBRID INTELLIGENT DATASET CLEANER[/]")
         self.logger.info("=" * 60)
-        self.logger.info(f"Input: {input_path}")
-        
+        self.logger.info(f"Input: {input_file}")
+
         try:
             # Load dataset
-            df = load_dataset(input_path)
-            
+            df = load_dataset(input_file)
+
             # Clean the data
             cleaned_df, original_profile, cleaned_profile = self.clean_dataframe(
-                df, 
-                filename=input_path.name
+                df,
+                filename=input_file.name
             )
-            
+
             # Generate output name
-            if output_name is None:
+            final_output_name = output_name
+            if final_output_name is None:
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                output_name = f"{input_path.stem}_cleaned_{timestamp}"
-            
+                final_output_name = f"{input_file.stem}_cleaned_{timestamp}"
+
             # Save outputs
-            output_base = self.output_dir / output_name
+            output_base = self.output_dir / final_output_name
             csv_path, excel_path = save_dataset(cleaned_df, output_base)
-            
+
             # Generate report
             report_path = None
+            processing_time = (datetime.now() - start_time).total_seconds()
             if self.generate_report:
                 outliers_count = sum(len(v) for v in self.ml_cleaner.outlier_indices.values())
                 validation_count = self.validation_result.total_issues if self.validation_result else 0
-                
+
                 report_path = self.reporter.generate_report(
                     original_profile=original_profile,
                     cleaned_profile=cleaned_profile,
                     actions=self.all_actions,
-                    output_name=output_name,
+                    output_name=final_output_name,
+                    processing_time=processing_time,
                     imputed_columns=dict(self.ml_cleaner.imputed_counts),
                     outliers_flagged=outliers_count,
                     validation_issues=validation_count
                 )
-            
-            # Calculate metrics
-            processing_time = (datetime.now() - start_time).total_seconds()
-            
+
             result = CleaningResult(
                 success=True,
-                original_file=str(input_path),
+                original_file=str(input_file),
                 cleaned_csv_path=csv_path,
                 cleaned_excel_path=excel_path,
                 report_path=report_path,
@@ -184,14 +181,14 @@ class HybridCleaner:
                 imputed_columns=dict(self.ml_cleaner.imputed_counts),
                 processing_time_seconds=round(processing_time, 2)
             )
-            
+
             self._log_result(result)
             return result
-            
+
         except Exception as e:
             self.logger.error(f"Cleaning failed: {e}")
             processing_time = (datetime.now() - start_time).total_seconds()
-            
+
             return CleaningResult(
                 success=False,
                 original_file=str(input_path),
@@ -209,29 +206,33 @@ class HybridCleaner:
                 processing_time_seconds=round(processing_time, 2),
                 error_message=str(e)
             )
-    
+
     def clean_dataframe(
-        self, 
+        self,
         df: pd.DataFrame,
         filename: str = "dataset"
     ) -> Tuple[pd.DataFrame, DatasetProfile, DatasetProfile]:
         """
         Clean a DataFrame through all pipeline stages.
-        
+
         Args:
             df: Input DataFrame
             filename: Name for reporting
-            
+
         Returns:
             Tuple of (cleaned DataFrame, original profile, cleaned profile)
         """
+        import hashlib
+        schema_key = ','.join(sorted(df.columns.tolist()))
+        schema_hash = hashlib.md5(schema_key.encode()).hexdigest()[:8]
+
         self.all_actions = []
-        
+
         # Stage 1: Profile original data
         self.logger.info("")
         self.logger.info("[bold yellow]STAGE 1: DATA PROFILING[/]")
         original_profile = self.profiler.profile(df, filename)
-        
+
         # Stage 2: Rule-based cleaning
         if self.apply_rules:
             self.logger.info("")
@@ -239,18 +240,22 @@ class HybridCleaner:
             rule_result = self.rule_engine.clean(df)
             df = rule_result.cleaned_df
             self.all_actions.extend(rule_result.actions)
-        
+
         # Stage 3: Classical ML processing
         if self.apply_ml:
             self.logger.info("")
             self.logger.info("[bold yellow]STAGE 3: CLASSICAL ML PROCESSING[/]")
+
+            # Load pre-trained models if matching schema available
+            self.ml_cleaner.load_models(f"classical_state_{schema_hash}.pkl")
+
             df = self.ml_cleaner.process(
                 df,
                 score_columns=True,
                 impute_missing=True,
                 detect_outliers=True
             )
-            
+
             # Record imputation actions
             for col, count in self.ml_cleaner.imputed_counts.items():
                 strategy = self.ml_cleaner.smart_imputer.strategies.get(col, 'unknown')
@@ -260,13 +265,13 @@ class HybridCleaner:
                     description=f"Imputed {count} missing values in '{col}' using {strategy}",
                     rows_affected=count
                 ))
-        
+
         # Stage 3.5: Data Validation (flag issues, don't delete)
         if self.apply_validation:
             self.logger.info("")
             self.logger.info("[bold yellow]STAGE 3.5: DATA VALIDATION[/]")
             self.validation_result = self.validator.validate(df)
-            
+
             # Record validation issues as actions
             for issue in self.validation_result.issues:
                 self.all_actions.append(CleaningAction(
@@ -275,20 +280,20 @@ class HybridCleaner:
                     description=f"{issue.issue_type.upper()}: {issue.description}",
                     rows_affected=len(issue.row_indices)
                 ))
-        
+
         # Stage 4: Deep learning anomaly detection
         if self.apply_dl:
             self.logger.info("")
             self.logger.info("[bold yellow]STAGE 4: DEEP LEARNING ANALYSIS[/]")
-            
+
             # Try to load pre-trained model or use fitted model
-            if not self.dl_detector.load_model():
+            if not self.dl_detector.load_model(f"autoencoder_model_{schema_hash}.pkl"):
                 # Fit on current data (for standalone use)
                 self.dl_detector.fit(df)
-            
+
             # Detect anomalies
             anomalies, scores = self.dl_detector.detect_anomalies(df, return_scores=True)
-            
+
             anomaly_count = anomalies.sum()
             if anomaly_count > 0:
                 self.all_actions.append(CleaningAction(
@@ -297,23 +302,23 @@ class HybridCleaner:
                     description=f"Flagged {anomaly_count} potential anomalies via deep learning",
                     rows_affected=anomaly_count
                 ))
-        
+
         # Stage 5: Final cleanup
         self.logger.info("")
         self.logger.info("[bold yellow]STAGE 5: FINAL CLEANUP[/]")
-        
+
         # Remove internal flag columns if configured
         if self.remove_outlier_flag:
             flag_cols = [c for c in df.columns if c.startswith('_')]
             if flag_cols:
                 df = df.drop(columns=flag_cols)
                 self.logger.info(f"  Removed {len(flag_cols)} internal flag columns")
-        
+
         # Profile cleaned data
         cleaned_profile = self.profiler.profile(df, f"{filename}_cleaned")
-        
+
         return df, original_profile, cleaned_profile
-    
+
     def _summarize_actions(self) -> Dict[str, int]:
         """Summarize actions by type."""
         summary = {}
@@ -321,7 +326,7 @@ class HybridCleaner:
             action_type = action.action_type
             summary[action_type] = summary.get(action_type, 0) + 1
         return summary
-    
+
     def _log_result(self, result: CleaningResult):
         """Log final results."""
         self.logger.info("")
@@ -347,12 +352,12 @@ def clean_dataset(
 ) -> CleaningResult:
     """
     Convenience function to clean a dataset.
-    
+
     Args:
         input_path: Path to input file
         output_name: Base name for outputs
         config: Configuration overrides
-        
+
     Returns:
         CleaningResult
     """

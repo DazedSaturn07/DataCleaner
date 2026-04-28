@@ -22,7 +22,7 @@ from pathlib import Path
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent))
 
-from src.cleaner import HybridCleaner, CleaningResult
+from src.cleaner import HybridCleaner
 from src.utils import setup_logging, console
 
 
@@ -40,80 +40,80 @@ Examples:
 For more information, see the README.md file.
         """
     )
-    
+
     parser.add_argument(
         'input_file',
         type=str,
         help='Path to input CSV or Excel file'
     )
-    
+
     parser.add_argument(
         '-o', '--output-name',
         type=str,
         default=None,
         help='Base name for output files (default: auto-generated)'
     )
-    
+
     parser.add_argument(
         '--output-dir',
         type=str,
         default=None,
         help='Directory for output files (default: reports/)'
     )
-    
+
     parser.add_argument(
         '--no-rules',
         action='store_true',
         help='Disable rule-based cleaning'
     )
-    
+
     parser.add_argument(
         '--no-ml',
         action='store_true',
         help='Disable classical ML processing'
     )
-    
+
     parser.add_argument(
         '--no-dl',
         action='store_true',
         help='Disable deep learning processing'
     )
-    
+
     parser.add_argument(
         '--no-report',
         action='store_true',
         help='Disable report generation'
     )
-    
+
     parser.add_argument(
         '-v', '--verbose',
         action='store_true',
         help='Enable verbose logging'
     )
-    
+
     return parser.parse_args()
 
 
 def main():
     """Main entry point."""
     args = parse_arguments()
-    
+
     # Setup logging
     import logging
     log_level = logging.DEBUG if args.verbose else logging.INFO
     setup_logging(log_level=log_level, log_name="cleaner")
-    
+
     # Validate input file
     input_path = Path(args.input_file)
     if not input_path.exists():
         console.print(f"[red]Error:[/] File not found: {input_path}")
         sys.exit(1)
-    
+
     if input_path.suffix.lower() not in {'.csv', '.xlsx', '.xls'}:
         console.print(f"[red]Error:[/] Unsupported file type: {input_path.suffix}")
         console.print("Supported formats: CSV (.csv), Excel (.xlsx, .xls)")
         sys.exit(1)
-    
+
     # Build configuration
     config = {
         'apply_rules': not args.no_rules,
@@ -121,10 +121,10 @@ def main():
         'apply_dl': not args.no_dl,
         'generate_report': not args.no_report
     }
-    
+
     # Set output directory
     output_dir = Path(args.output_dir) if args.output_dir else None
-    
+
     # Create cleaner and run
     try:
         cleaner = HybridCleaner(config=config, output_dir=output_dir)
@@ -132,7 +132,7 @@ def main():
             str(input_path),
             output_name=args.output_name
         )
-        
+
         if result.success:
             console.print("")
             console.print("[bold green]✓ Cleaning completed successfully![/]")
@@ -146,7 +146,7 @@ def main():
         else:
             console.print(f"[red]✗ Cleaning failed:[/] {result.error_message}")
             sys.exit(1)
-            
+
     except KeyboardInterrupt:
         console.print("\n[yellow]Cleaning interrupted by user[/]")
         sys.exit(130)

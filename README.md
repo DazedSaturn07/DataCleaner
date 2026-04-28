@@ -47,7 +47,7 @@ User Dataset
 
 ```bash
 # Clone/download the project
-cd hybrid-data-cleaner
+cd CleanIq
 
 # Install dependencies
 pip install -r requirements.txt
@@ -82,7 +82,7 @@ python run_cleaner.py data.csv --output-name my_cleaned_data
 ## 📁 Project Structure
 
 ```
-hybrid-data-cleaner/
+CleanIq/
 ├── data/
 │   ├── raw/                    # Place input files here
 │   ├── training/               # Clean reference datasets for training
