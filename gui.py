@@ -1,949 +1,690 @@
 #!/usr/bin/env python3
-"""
-CleanIq — Professional GUI for the Hybrid Intelligent Dataset Cleaner.
+"""CleanIq desktop workspace. Tk stays on the UI thread; models are opt-in."""
 
-Launch:
-    python gui.py
-"""
-
-import sys
+import copy
+import json
+import logging
 import os
-import threading
 import queue
+import re
+import threading
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from datetime import datetime
-from typing import List, Optional, Dict, Any
-
-# ── ensure src is importable ──────────────────────────────────────────────────
-sys.path.insert(0, str(Path(__file__).parent))
+from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 from tkinterdnd2 import DND_FILES, TkinterDnD
-import tkinter as tk
-from tkinter import filedialog, messagebox
 
-# ── theme ─────────────────────────────────────────────────────────────────────
+from src.cleaner import HybridCleaner
+from src.utils import (
+    SUPPORTED_EXTENSIONS,
+    load_dataset,
+    get_logger,
+    discover_dataset_files,
+)
+
 ctk.set_appearance_mode("dark")
-ctk.set_default_color_theme("blue")
-
-# ── colour palette ────────────────────────────────────────────────────────────
 C = {
-    "bg":        "#0f1117",
-    "panel":     "#1a1d27",
-    "card":      "#21253a",
-    "accent":    "#4f8ef7",
-    "accent2":   "#7c5cfc",
-    "success":   "#22c55e",
-    "warning":   "#f59e0b",
-    "danger":    "#ef4444",
-    "muted":     "#6b7280",
-    "text":      "#e2e8f0",
-    "subtext":   "#94a3b8",
-    "border":    "#2d3452",
-    "hover":     "#2a2f47",
-    "drop":      "#1e2438",
+    "bg": "#0B111B",
+    "panel": "#111C2B",
+    "card": "#172538",
+    "border": "#273950",
+    "text": "#EDF2F5",
+    "muted": "#98A9BB",
+    "accent": "#7DE0C1",
+    "hover": "#A3EBD5",
+    "warning": "#F3C778",
+    "error": "#FF8F98",
 }
 
-SUPPORTED = {".csv", ".xlsx", ".xls", ".parquet", ".json"}
+
+def supported(path):
+    return path.is_file() and (
+        path.suffix.lower() in SUPPORTED_EXTENSIONS
+        or path.name.lower().endswith(".xes.gz")
+    )
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# MARKDOWN REPORT GENERATOR
-# ══════════════════════════════════════════════════════════════════════════════
-def generate_markdown_report(result: Any, output_path: Path) -> Path:
-    """Generate a Markdown cleaning report from a CleaningResult."""
-    lines: List[str] = []
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    lines += [
-        "# 🧹 CleanIq — Data Cleaning Report",
-        "",
-        f"**Generated:** {now}  ",
-        f"**File:** `{Path(result.original_file).name}`  ",
-        f"**Processing Time:** {result.processing_time_seconds:.2f}s  ",
-        "",
-        "---",
-        "",
-        "## 📊 Summary",
-        "",
-        "| Metric | Value |",
-        "|--------|-------|",
-        f"| Status | {'✅ Success' if result.success else '❌ Failed'} |",
-        f"| Rows Removed | {result.rows_removed:,} |",
-        f"| Columns Removed | {result.columns_removed:,} |",
-        f"| Values Imputed | {result.values_imputed:,} |",
-        f"| Anomalies Flagged | {result.anomalies_flagged:,} |",
-        f"| Validation Issues | {result.validation_issues:,} |",
-        "",
-    ]
-
-    if result.original_profile and result.cleaned_profile:
-        op, cp = result.original_profile, result.cleaned_profile
-        # compute missing counts from pct × rows (profile stores pct not count)
-        op_missing = f"{getattr(op, 'total_missing_pct', 0):.2f}%"
-        cp_missing = f"{getattr(cp, 'total_missing_pct', 0):.2f}%"
-        op_quality = getattr(op, 'overall_quality_score', getattr(op, 'quality_score', 0))
-        cp_quality = getattr(cp, 'overall_quality_score', getattr(cp, 'quality_score', 0))
-        lines += [
-            "## 🔍 Dataset Comparison",
-            "",
-            "| | Original | Cleaned |",
-            "|--|---------|---------|",
-            f"| Rows | {op.rows:,} | {cp.rows:,} |",
-            f"| Columns | {op.columns} | {cp.columns} |",
-            f"| Missing Values | {op_missing} | {cp_missing} |",
-            f"| Duplicate Rows | {op.duplicate_rows:,} | {cp.duplicate_rows:,} |",
-            f"| Quality Score | {op_quality:.1f}/100 | {cp_quality:.1f}/100 |",
-            "",
-        ]
-
-    if result.actions_summary:
-        lines += [
-            "## ⚙️ Actions Performed",
-            "",
-            "| Action Type | Count |",
-            "|-------------|-------|",
-        ]
-        for action, count in sorted(result.actions_summary.items()):
-            lines.append(f"| {action.replace('_',' ').title()} | {count} |")
-        lines.append("")
-
-    if result.imputed_columns:
-        lines += [
-            "## 🔧 Imputed Columns",
-            "",
-            "| Column | Values Imputed |",
-            "|--------|---------------|",
-        ]
-        for col, cnt in result.imputed_columns.items():
-            lines.append(f"| `{col}` | {cnt:,} |")
-        lines.append("")
-
-    lines += [
-        "## 📁 Output Files",
-        "",
-        f"- **CSV:** `{result.cleaned_csv_path}`" if result.cleaned_csv_path else "",
-        f"- **Excel:** `{result.cleaned_excel_path}`" if result.cleaned_excel_path else "",
-        f"- **HTML Report:** `{result.report_path}`" if result.report_path else "",
-        "",
-        "---",
-        "*Report generated by CleanIq — Hybrid Intelligent Dataset Cleaner*",
-    ]
-
-    md_path = output_path.with_suffix(".md")
-    md_path.write_text("\n".join(lines), encoding="utf-8")
-    return md_path
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# FILE ENTRY  (data model for one queued file)
-# ══════════════════════════════════════════════════════════════════════════════
 class FileEntry:
-    QUEUED = "Queued"
-    PROCESSING = "Processing"
-    DONE = "Done"
-    ERROR = "Error"
-
-    def __init__(self, path: Path):
+    def __init__(self, path):
         self.path = path
-        self.status = self.QUEUED
-        self.progress = 0          # 0–100
+        self.status = "Queued"
         self.result = None
-        self.error_msg = ""
-        self.csv_path: Optional[Path] = None
-        self.excel_path: Optional[Path] = None
-        self.html_path: Optional[Path] = None
-        self.md_path: Optional[Path] = None
+        self.error = ""
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# FILE CARD WIDGET
-# ══════════════════════════════════════════════════════════════════════════════
 class FileCard(ctk.CTkFrame):
-    """One row in the file queue list."""
-
-    STATUS_COLOURS = {
-        FileEntry.QUEUED:      C["muted"],
-        FileEntry.PROCESSING:  C["accent"],
-        FileEntry.DONE:        C["success"],
-        FileEntry.ERROR:       C["danger"],
-    }
-    STATUS_ICONS = {
-        FileEntry.QUEUED:      "⏸",
-        FileEntry.PROCESSING:  "⚙",
-        FileEntry.DONE:        "✅",
-        FileEntry.ERROR:       "❌",
-    }
-
-    def __init__(self, master, entry: FileEntry, on_remove, on_open_csv,
-                 on_open_excel, on_open_html, on_open_md, **kw):
-        super().__init__(master, fg_color=C["card"], corner_radius=10,
-                         border_width=1, border_color=C["border"], **kw)
+    def __init__(self, master, entry, app):
+        super().__init__(
+            master,
+            fg_color=C["card"],
+            corner_radius=10,
+            border_width=1,
+            border_color=C["border"],
+        )
         self.entry = entry
-        self._build(on_remove, on_open_csv, on_open_excel, on_open_html, on_open_md)
-
-    def _build(self, on_remove, on_open_csv, on_open_excel, on_open_html, on_open_md):
-        self.columnconfigure(1, weight=1)
-
-        # status icon
-        self.lbl_icon = ctk.CTkLabel(self, text="⏸", font=("Segoe UI", 16),
-                                     width=30, text_color=C["muted"])
-        self.lbl_icon.grid(row=0, column=0, padx=(12, 6), pady=10, sticky="w")
-
-        # filename + size
-        info = ctk.CTkFrame(self, fg_color="transparent")
-        info.grid(row=0, column=1, sticky="ew", pady=6)
-        info.columnconfigure(0, weight=1)
-
-        self.lbl_name = ctk.CTkLabel(info,
-            text=self.entry.path.name, anchor="w",
-            font=("Segoe UI", 13, "bold"), text_color=C["text"])
-        self.lbl_name.grid(row=0, column=0, sticky="ew")
-
-        size_mb = self.entry.path.stat().st_size / 1_048_576
-        self.lbl_meta = ctk.CTkLabel(info,
-            text=f"{size_mb:.2f} MB  •  {self.entry.path.suffix.upper()}",
-            anchor="w", font=("Segoe UI", 11), text_color=C["subtext"])
-        self.lbl_meta.grid(row=1, column=0, sticky="ew")
-
-        # progress bar (hidden until processing)
-        self.progress_bar = ctk.CTkProgressBar(info, height=4, corner_radius=2,
-                                               progress_color=C["accent"],
-                                               fg_color=C["border"])
-        self.progress_bar.set(0)
-
-        self.lbl_status = ctk.CTkLabel(info, text="Queued", anchor="w",
-                                       font=("Segoe UI", 11), text_color=C["muted"])
-
-        # action buttons (hidden until done)
-        self.btn_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.btn_frame.grid(row=0, column=2, padx=(4, 4), pady=6)
-
-        self.btn_csv   = self._small_btn(self.btn_frame, "CSV",   on_open_csv,   C["success"])
-        self.btn_excel = self._small_btn(self.btn_frame, "Excel", on_open_excel, C["accent"])
-        self.btn_html  = self._small_btn(self.btn_frame, "HTML",  on_open_html,  C["accent2"])
-        self.btn_md    = self._small_btn(self.btn_frame, "MD",    on_open_md,    C["warning"])
-        for b in (self.btn_csv, self.btn_excel, self.btn_html, self.btn_md):
-            b.pack_forget()
-
-        # remove button
-        self.btn_remove = ctk.CTkButton(self, text="✕", width=28, height=28,
-                                        fg_color="transparent", hover_color=C["danger"],
-                                        text_color=C["muted"], font=("Segoe UI", 13),
-                                        command=on_remove, corner_radius=6)
-        self.btn_remove.grid(row=0, column=3, padx=(0, 8))
-
-    def _small_btn(self, parent, label, cmd, colour):
-        return ctk.CTkButton(parent, text=label, width=52, height=26,
-                             fg_color=colour, hover_color=colour,
-                             text_color="white", font=("Segoe UI", 10, "bold"),
-                             command=cmd, corner_radius=5)
+        self.app = app
+        self.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            self,
+            text=entry.path.name,
+            font=("Segoe UI", 14, "bold"),
+            text_color=C["text"],
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 0))
+        self.detail = ctk.CTkLabel(
+            self,
+            text=f"{entry.path.suffix.upper().lstrip('.')}  /  {entry.path.stat().st_size / 1024**2:.2f} MB",
+            font=("Segoe UI", 11),
+            text_color=C["muted"],
+            anchor="w",
+        )
+        self.detail.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self.badge = ctk.CTkLabel(
+            self, text="Queued", text_color=C["muted"], font=("Segoe UI", 11, "bold")
+        )
+        self.badge.grid(row=0, column=1, padx=12)
+        self.action = ctk.CTkButton(
+            self,
+            text="Preview",
+            width=82,
+            height=28,
+            fg_color=C["border"],
+            command=lambda: app.preview(entry),
+        )
+        self.action.grid(row=1, column=1, padx=12)
+        self.remove = ctk.CTkButton(
+            self,
+            text="×",
+            width=28,
+            height=28,
+            fg_color="transparent",
+            text_color=C["muted"],
+            hover_color=C["border"],
+            command=lambda: app.remove(entry),
+        )
+        self.remove.grid(row=0, column=2, padx=(0, 10))
+        self.bar = ctk.CTkProgressBar(
+            self,
+            height=3,
+            progress_color=C["accent"],
+            fg_color=C["card"],
+            mode="indeterminate",
+        )
+        self.bar.grid(row=2, column=0, columnspan=3, sticky="ew")
+        self.bar.set(0)
 
     def refresh(self):
-        e = self.entry
-        colour = self.STATUS_COLOURS.get(e.status, C["muted"])
-        icon   = self.STATUS_ICONS.get(e.status, "⏸")
-        self.lbl_icon.configure(text=icon, text_color=colour)
-
-
-        if e.status == FileEntry.PROCESSING:
-            self.progress_bar.grid(row=2, column=0, sticky="ew", pady=(2, 0))
-            self.lbl_status.grid(row=3, column=0, sticky="ew")
-            self.progress_bar.set(e.progress / 100)
-            self.lbl_status.configure(
-                text=f"Processing… {e.progress}%", text_color=C["accent"])
-            for b in (self.btn_csv, self.btn_excel, self.btn_html, self.btn_md):
-                b.pack_forget()
-            self.btn_remove.configure(state="disabled")
-
-        elif e.status == FileEntry.DONE:
-            self.progress_bar.set(1)
-            self.lbl_status.configure(text="✅ Cleaned successfully",
-                                      text_color=C["success"])
-            self.lbl_status.grid(row=3, column=0, sticky="ew")
-            self.btn_remove.configure(state="normal")
-            # show relevant buttons
-            for b in (self.btn_csv, self.btn_excel, self.btn_html, self.btn_md):
-                b.pack_forget()
-            if e.csv_path:
-                self.btn_csv.pack(side="left", padx=2)
-            if e.excel_path:
-                self.btn_excel.pack(side="left", padx=2)
-            if e.html_path:
-                self.btn_html.pack(side="left", padx=2)
-            if e.md_path:
-                self.btn_md.pack(side="left", padx=2)
-            self.configure(border_color=C["success"])
-
-        elif e.status == FileEntry.ERROR:
-            self.progress_bar.grid_forget()
-            self.lbl_status.configure(
-                text=f"❌ {e.error_msg[:80]}", text_color=C["danger"])
-            self.lbl_status.grid(row=2, column=0, sticky="ew", columnspan=2)
-            self.btn_remove.configure(state="normal")
-            self.configure(border_color=C["danger"])
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# DRAG-DROP ZONE
-# ══════════════════════════════════════════════════════════════════════════════
-class DropZone(ctk.CTkFrame):
-    def __init__(self, master, on_drop_files, **kw):
-        super().__init__(master, fg_color=C["drop"], corner_radius=14,
-                         border_width=2, border_color=C["border"], **kw)
-        self._on_drop = on_drop_files
-        self._build()
-        self._register_dnd()
-
-    def _build(self):
-        self.columnconfigure(0, weight=1)
-        ctk.CTkLabel(self, text="📂", font=("Segoe UI Emoji", 36),
-                     text_color=C["accent"]).grid(row=0, column=0, pady=(24, 4))
-        ctk.CTkLabel(self, text="Drag & Drop Files or Folders Here",
-                     font=("Segoe UI", 15, "bold"),
-                     text_color=C["text"]).grid(row=1, column=0)
-        ctk.CTkLabel(self,
-                     text="CSV · XLSX · XLS · Parquet · JSON",
-                     font=("Segoe UI", 11), text_color=C["subtext"]).grid(row=2, column=0, pady=(2, 16))
-
-        btn_row = ctk.CTkFrame(self, fg_color="transparent")
-        btn_row.grid(row=3, column=0, pady=(0, 24))
-        ctk.CTkButton(btn_row, text="  Browse Files",
-                      image=None, compound="left",
-                      width=150, height=38, corner_radius=8,
-                      fg_color=C["accent"], hover_color="#3a7be0",
-                      font=("Segoe UI", 12, "bold"),
-                      command=self._browse_files).pack(side="left", padx=6)
-        ctk.CTkButton(btn_row, text="  Add Folder",
-                      width=150, height=38, corner_radius=8,
-                      fg_color=C["card"], hover_color=C["hover"],
-                      border_width=1, border_color=C["border"],
-                      font=("Segoe UI", 12, "bold"),
-                      command=self._browse_folder).pack(side="left", padx=6)
-
-    def _register_dnd(self):
-        try:
-            self.drop_target_register(DND_FILES)
-            self.dnd_bind("<<Drop>>", self._on_dnd)
-            self.dnd_bind("<<DragEnter>>", lambda e: self.configure(border_color=C["accent"]))
-            self.dnd_bind("<<DragLeave>>", lambda e: self.configure(border_color=C["border"]))
-        except Exception:
-            pass  # DnD not available on this platform
-
-    def _on_dnd(self, event):
-        self.configure(border_color=C["border"])
-        raw = event.data
-        # tkinterdnd2 wraps paths with spaces in braces
-        paths = []
-        if raw.startswith("{"):
-            import re
-            paths = re.findall(r"\{([^}]+)\}", raw)
-            rest  = re.sub(r"\{[^}]+\}", "", raw).split()
-            paths += rest
+        entry = self.entry
+        color = (
+            C["error"]
+            if entry.status == "Failed"
+            else C["warning"]
+            if entry.status == "Review needed"
+            else C["accent"]
+            if entry.status == "Prepared"
+            else C["muted"]
+        )
+        self.badge.configure(text=entry.status, text_color=color)
+        self.remove.configure(state="disabled" if self.app.running else "normal")
+        if entry.status == "Preparing":
+            self.bar.start()
+            self.detail.configure(
+                text="Profiling, formatting and checking the dataset…"
+            )
+            self.action.configure(state="disabled")
         else:
-            paths = raw.split()
-        self._deliver([Path(p) for p in paths if p])
-
-    def _browse_files(self):
-        files = filedialog.askopenfilenames(
-            title="Select dataset files",
-            filetypes=[
-                ("All supported", "*.csv *.xlsx *.xls *.parquet *.json"),
-                ("CSV", "*.csv"), ("Excel", "*.xlsx *.xls"),
-                ("Parquet", "*.parquet"), ("JSON", "*.json"),
-            ])
-        if files:
-            self._deliver([Path(f) for f in files])
-
-    def _browse_folder(self):
-        folder = filedialog.askdirectory(title="Select folder containing datasets")
-        if folder:
-            folder = Path(folder)
-            paths = []
-            for ext in SUPPORTED:
-                paths.extend(folder.rglob(f"*{ext}"))
-            self._deliver(sorted(paths))
-
-    def _deliver(self, paths: List[Path]):
-        valid = [p for p in paths if p.is_file() and p.suffix.lower() in SUPPORTED]
-        if valid:
-            self._on_drop(valid)
+            self.bar.stop()
+            self.bar.set(1 if entry.result else 0)
+            self.action.configure(state="normal")
+        if entry.result:
+            self.detail.configure(
+                text=f"{entry.result.accepted_rows:,} accepted  /  {entry.result.review_rows:,} for review  /  {entry.result.processing_time_seconds:.1f}s"
+            )
+            self.action.configure(
+                text="Outputs", command=lambda: self.app.show_outputs(entry)
+            )
+        elif entry.error:
+            self.detail.configure(text=entry.error[:110], text_color=C["error"])
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SETTINGS PANEL
-# ══════════════════════════════════════════════════════════════════════════════
-class SettingsPanel(ctk.CTkFrame):
-    def __init__(self, master, **kw):
-        super().__init__(master, fg_color=C["panel"], corner_radius=12,
-                         border_width=1, border_color=C["border"], **kw)
-        self._build()
+class LogHandler(logging.Handler):
+    def __init__(self, app):
+        super().__init__(logging.INFO)
+        self.app = app
 
-    def _build(self):
-        pad = {"padx": 18, "pady": 6}
-
-        ctk.CTkLabel(self, text="⚙  Settings",
-                     font=("Segoe UI", 13, "bold"),
-                     text_color=C["text"]).grid(row=0, column=0, columnspan=2,
-                                                sticky="w", padx=18, pady=(14, 8))
-
-        # Output format
-        ctk.CTkLabel(self, text="Output Format",
-                     font=("Segoe UI", 11), text_color=C["subtext"]).grid(
-                         row=1, column=0, columnspan=2, sticky="w", **pad)
-
-        self.var_csv   = ctk.BooleanVar(value=True)
-        self.var_excel = ctk.BooleanVar(value=False)
-
-        ctk.CTkCheckBox(self, text="CSV  (default)", variable=self.var_csv,
-                        checkbox_width=18, checkbox_height=18,
-                        text_color=C["text"]).grid(row=2, column=0, sticky="w", padx=18)
-        ctk.CTkCheckBox(self, text="Excel (.xlsx)", variable=self.var_excel,
-                        checkbox_width=18, checkbox_height=18,
-                        text_color=C["text"]).grid(row=3, column=0, sticky="w", padx=18, pady=(0, 8))
-
-        # Output directory
-        ctk.CTkLabel(self, text="Output Directory",
-                     font=("Segoe UI", 11), text_color=C["subtext"]).grid(
-                         row=4, column=0, columnspan=2, sticky="w", **pad)
-
-        self.var_outdir = ctk.StringVar(value=str(
-            Path(__file__).parent / "reports"))
-
-        dir_frame = ctk.CTkFrame(self, fg_color="transparent")
-        dir_frame.grid(row=5, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 8))
-        dir_frame.columnconfigure(0, weight=1)
-
-        self.ent_outdir = ctk.CTkEntry(dir_frame, textvariable=self.var_outdir,
-                                       height=30, font=("Segoe UI", 10),
-                                       fg_color=C["card"], border_color=C["border"],
-                                       text_color=C["subtext"])
-        self.ent_outdir.grid(row=0, column=0, sticky="ew")
-        ctk.CTkButton(dir_frame, text="…", width=30, height=30,
-                      fg_color=C["card"], hover_color=C["hover"],
-                      border_width=1, border_color=C["border"],
-                      command=self._pick_dir).grid(row=0, column=1, padx=(4, 0))
-
-        # Report options
-        ctk.CTkLabel(self, text="Reports",
-                     font=("Segoe UI", 11), text_color=C["subtext"]).grid(
-                         row=6, column=0, columnspan=2, sticky="w", **pad)
-
-        self.var_html = ctk.BooleanVar(value=True)
-        self.var_md   = ctk.BooleanVar(value=True)
-
-        ctk.CTkCheckBox(self, text="HTML Report", variable=self.var_html,
-                        checkbox_width=18, checkbox_height=18,
-                        text_color=C["text"]).grid(row=7, column=0, sticky="w", padx=18)
-        ctk.CTkCheckBox(self, text="Markdown Report", variable=self.var_md,
-                        checkbox_width=18, checkbox_height=18,
-                        text_color=C["text"]).grid(row=8, column=0, sticky="w",
-                                                   padx=18, pady=(0, 14))
-
-    def _pick_dir(self):
-        d = filedialog.askdirectory(title="Select output directory")
-        if d:
-            self.var_outdir.set(d)
-
-    @property
-    def output_dir(self) -> Path:
-        return Path(self.var_outdir.get())
-
-    @property
-    def want_csv(self) -> bool:
-        return self.var_csv.get()
-
-    @property
-    def want_excel(self) -> bool:
-        return self.var_excel.get()
-
-    @property
-    def want_html(self) -> bool:
-        return self.var_html.get()
-
-    @property
-    def want_md(self) -> bool:
-        return self.var_md.get()
+    def emit(self, record):
+        text = re.sub(
+            r"\[/?(?:bold )?(?:red|green|yellow|cyan|magenta|dim|/)[^\]]*\]",
+            "",
+            record.getMessage(),
+        )
+        self.app.events.put(("log", text))
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# LOG PANEL
-# ══════════════════════════════════════════════════════════════════════════════
-class LogPanel(ctk.CTkFrame):
-    def __init__(self, master, **kw):
-        super().__init__(master, fg_color=C["panel"], corner_radius=12,
-                         border_width=1, border_color=C["border"], **kw)
-        self._build()
-
-    def _build(self):
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=14, pady=(10, 4))
-        ctk.CTkLabel(header, text="📋  Live Log",
-                     font=("Segoe UI", 12, "bold"),
-                     text_color=C["text"]).pack(side="left")
-        ctk.CTkButton(header, text="Clear", width=56, height=24,
-                      fg_color=C["card"], hover_color=C["hover"],
-                      font=("Segoe UI", 10),
-                      text_color=C["subtext"],
-                      command=self.clear).pack(side="right")
-
-        self.text = ctk.CTkTextbox(self, font=("Consolas", 11),
-                                   fg_color=C["bg"], text_color=C["text"],
-                                   wrap="word", state="disabled",
-                                   scrollbar_button_color=C["border"])
-        self.text.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-
-    def append(self, msg: str, colour: str = C["text"]):
-        self.text.configure(state="normal")
-        ts = datetime.now().strftime("%H:%M:%S")
-        self.text.insert("end", f"[{ts}]  {msg}\n")
-        self.text.see("end")
-        self.text.configure(state="disabled")
-
-    def clear(self):
-        self.text.configure(state="normal")
-        self.text.delete("1.0", "end")
-        self.text.configure(state="disabled")
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# STATS BAR
-# ══════════════════════════════════════════════════════════════════════════════
-class StatsBar(ctk.CTkFrame):
-    def __init__(self, master, **kw):
-        super().__init__(master, fg_color=C["panel"], corner_radius=10,
-                         border_width=1, border_color=C["border"],
-                         height=52, **kw)
-        self.pack_propagate(False)
-        self._metrics: Dict[str, ctk.CTkLabel] = {}
-        self._build()
-
-    def _build(self):
-        fields = [
-            ("Queued", "0",   C["subtext"]),
-            ("Processing", "0", C["accent"]),
-            ("Done", "0",     C["success"]),
-            ("Errors", "0",   C["danger"]),
-            ("Rows Cleaned", "—", C["text"]),
-        ]
-        for i, (label, default, colour) in enumerate(fields):
-            f = ctk.CTkFrame(self, fg_color="transparent")
-            f.pack(side="left", expand=True, fill="both", padx=8)
-            ctk.CTkLabel(f, text=label, font=("Segoe UI", 9),
-                         text_color=C["subtext"]).pack()
-            lbl = ctk.CTkLabel(f, text=default,
-                               font=("Segoe UI", 14, "bold"),
-                               text_color=colour)
-            lbl.pack()
-            self._metrics[label] = lbl
-
-    def update_stats(self, queued, processing, done, errors, rows):
-        self._metrics["Queued"].configure(text=str(queued))
-        self._metrics["Processing"].configure(text=str(processing))
-        self._metrics["Done"].configure(text=str(done))
-        self._metrics["Errors"].configure(text=str(errors))
-        self._metrics["Rows Cleaned"].configure(
-            text=f"{rows:,}" if isinstance(rows, int) else rows)
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# MAIN APPLICATION
-# ══════════════════════════════════════════════════════════════════════════════
 class CleanIqApp(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
-        self.title("CleanIq — Hybrid Intelligent Dataset Cleaner")
-        self.geometry("1280x800")
-        self.minsize(960, 640)
+        self.title("CleanIq · Dataset preparation")
+        self.geometry("1220x840")
+        self.minsize(960, 700)
         self.configure(bg=C["bg"])
+        self.entries = []
+        self.cards = {}
+        self.events = queue.Queue()
+        self.running = False
+        self.cancel = threading.Event()
+        self.executor = None
+        self.schema_config = {}
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self._build()
+        self.logger = get_logger()
+        self.handler = LogHandler(self)
+        self.logger.addHandler(self.handler)
+        self.poll_id = self.after(50, self.poll)
 
-        # set window icon (optional)
-        try:
-            icon = tk.PhotoImage(data=_ICON_B64)
-            self.iconphoto(True, icon)
-        except Exception:
-            pass
+    def label(self, master, text, size=12, color=None, **kwargs):
+        return ctk.CTkLabel(
+            master,
+            text=text,
+            font=("Segoe UI", size),
+            text_color=color or C["text"],
+            **kwargs,
+        )
 
-        self._entries: List[FileEntry] = []
-        self._cards:   Dict[int, FileCard] = {}   # id(entry) → card
-        self._ui_queue: queue.Queue = queue.Queue()
-        self._is_cleaning = False
-        self._total_rows_cleaned = 0
+    def button(self, master, text, command, primary=False, **kwargs):
+        return ctk.CTkButton(
+            master,
+            text=text,
+            command=command,
+            fg_color=C["accent"] if primary else C["card"],
+            hover_color=C["hover"] if primary else C["border"],
+            text_color=C["bg"] if primary else C["text"],
+            corner_radius=8,
+            font=("Segoe UI", 12, "bold"),
+            **kwargs,
+        )
 
-        self._build_ui()
-        self._poll_ui()
-
-    # ── UI construction ───────────────────────────────────────────────────────
-    def _build_ui(self):
+    def _build(self):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
-
-        self._build_header()
-
-        # main body
-        body = ctk.CTkFrame(self, fg_color="transparent")
-        body.grid(row=1, column=0, sticky="nsew", padx=16, pady=8)
-        body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, weight=0)
-        body.rowconfigure(0, weight=0)
-        body.rowconfigure(1, weight=1)
-        body.rowconfigure(2, weight=0)
-
-        # drop zone
-        self.drop_zone = DropZone(body, on_drop_files=self._add_files)
-        self.drop_zone.grid(row=0, column=0, columnspan=1, sticky="ew",
-                             padx=(0, 8), pady=(0, 8))
-
-        # settings
-        self.settings = SettingsPanel(body)
-        self.settings.grid(row=0, column=1, rowspan=2, sticky="nsew",
-                           padx=(0, 0), pady=(0, 8))
-
-        # file list
-        list_frame = ctk.CTkFrame(body, fg_color=C["panel"], corner_radius=12,
-                                  border_width=1, border_color=C["border"])
-        list_frame.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
-        list_frame.rowconfigure(1, weight=1)
-        list_frame.columnconfigure(0, weight=1)
-
-        # list header
-        lh = ctk.CTkFrame(list_frame, fg_color="transparent")
-        lh.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 6))
-        self.lbl_queue_count = ctk.CTkLabel(lh, text="Files Queue  (0 files)",
-                                            font=("Segoe UI", 12, "bold"),
-                                            text_color=C["text"])
-        self.lbl_queue_count.pack(side="left")
-        ctk.CTkButton(lh, text="Clear All", width=80, height=26,
-                      fg_color=C["card"], hover_color=C["hover"],
-                      border_width=1, border_color=C["border"],
-                      font=("Segoe UI", 10), text_color=C["subtext"],
-                      command=self._clear_all).pack(side="right")
-
-        self.scroll_frame = ctk.CTkScrollableFrame(list_frame, fg_color="transparent",
-                                                    scrollbar_button_color=C["border"])
-        self.scroll_frame.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
-        self.scroll_frame.columnconfigure(0, weight=1)
-
-        self.lbl_empty = ctk.CTkLabel(self.scroll_frame,
-                                      text="No files added yet.\nDrag & drop files above or use the Browse buttons.",
-                                      font=("Segoe UI", 12),
-                                      text_color=C["muted"])
-        self.lbl_empty.grid(row=0, column=0, pady=40)
-
-        # bottom bar
-        bottom = ctk.CTkFrame(body, fg_color="transparent")
-        bottom.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 0))
-        bottom.columnconfigure(1, weight=1)
-
-        self.stats_bar = StatsBar(bottom)
-        self.stats_bar.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-
-        self.btn_clean = ctk.CTkButton(bottom,
-            text="🚀  START CLEANING",
-            width=220, height=52,
-            corner_radius=10,
-            fg_color=C["accent"], hover_color="#3a7be0",
-            font=("Segoe UI", 14, "bold"),
-            command=self._start_cleaning)
-        self.btn_clean.grid(row=0, column=1, sticky="e")
-
-        # log panel — below the body
-        self.log_panel = LogPanel(self)
-        self.log_panel.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 12))
-        self.rowconfigure(2, weight=0, minsize=140)
-
-    def _build_header(self):
-        hdr = ctk.CTkFrame(self, fg_color=C["panel"], corner_radius=0, height=62)
-        hdr.grid(row=0, column=0, sticky="ew")
-        hdr.columnconfigure(1, weight=1)
-        hdr.pack_propagate(False)
-
-        ctk.CTkLabel(hdr, text="🧹  CleanIq",
-                     font=("Segoe UI", 18, "bold"),
-                     text_color=C["text"]).pack(side="left", padx=20)
-        ctk.CTkLabel(hdr, text="Hybrid Intelligent Dataset Cleaner",
-                     font=("Segoe UI", 11),
-                     text_color=C["subtext"]).pack(side="left")
-
-        # theme toggle
-        self.theme_btn = ctk.CTkButton(hdr, text="☀ Light", width=80, height=30,
-                                       fg_color=C["card"], hover_color=C["hover"],
-                                       text_color=C["subtext"], font=("Segoe UI", 10),
-                                       command=self._toggle_theme)
-        self.theme_btn.pack(side="right", padx=16)
-
-    # ── file management ───────────────────────────────────────────────────────
-    def _add_files(self, paths: List[Path]):
-        existing = {e.path for e in self._entries}
-        added = 0
-        for p in paths:
-            if p not in existing:
-                entry = FileEntry(p)
-                self._entries.append(entry)
-                self._add_card(entry)
-                existing.add(p)
-                added += 1
-        if added:
-            self.log_panel.append(f"Added {added} file(s) to the queue.")
-            self._refresh_empty_label()
-            self._refresh_stats()
-
-    def _add_card(self, entry: FileEntry):
-        row = len(self._cards)
-        card = FileCard(
-            self.scroll_frame, entry,
-            on_remove=lambda e=entry: self._remove_entry(e),
-            on_open_csv=lambda e=entry: self._open_path(e.csv_path),
-            on_open_excel=lambda e=entry: self._open_path(e.excel_path),
-            on_open_html=lambda e=entry: self._open_html(e.html_path),
-            on_open_md=lambda e=entry: self._open_path(e.md_path),
+        header = ctk.CTkFrame(self, fg_color=C["panel"], corner_radius=0)
+        header.grid(row=0, column=0, sticky="ew")
+        self.label(header, "CleanIq", 25, C["accent"]).pack(
+            side="left", padx=(24, 18), pady=20
         )
-        card.grid(row=row, column=0, sticky="ew", pady=4)
-        self._cards[id(entry)] = card
-        self.lbl_queue_count.configure(
-            text=f"Files Queue  ({len(self._entries)} files)")
+        self.label(header, "DATASET PREPARATION WORKSPACE", 11, C["muted"]).pack(
+            side="left"
+        )
+        self.label(header, "LOCAL PROCESSING", 11, C["accent"]).pack(
+            side="right", padx=24
+        )
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.grid(row=1, column=0, sticky="nsew", padx=22, pady=18)
+        body.columnconfigure(0, weight=1)
+        body.columnconfigure(1, minsize=292)
+        body.rowconfigure(1, weight=1)
+        intro = ctk.CTkFrame(
+            body,
+            fg_color=C["panel"],
+            corner_radius=12,
+            border_width=1,
+            border_color=C["border"],
+        )
+        intro.grid(row=0, column=0, sticky="ew", padx=(0, 16), pady=(0, 14))
+        self.label(
+            intro, "From messy files to a clear next step.", 21, anchor="w"
+        ).pack(fill="x", padx=20, pady=(18, 4))
+        self.label(
+            intro,
+            "Format consistently. Preserve uncertain values. Review before Power BI.",
+            12,
+            C["muted"],
+            anchor="w",
+        ).pack(fill="x", padx=20)
+        self.label(
+            intro,
+            "Drop files here · CSV / Excel / Parquet / Feather / JSON / XES",
+            11,
+            C["muted"],
+            anchor="w",
+        ).pack(fill="x", padx=20, pady=(10, 14))
+        intro.drop_target_register(DND_FILES)
+        intro.dnd_bind("<<Drop>>", self.drop)
+        controls = ctk.CTkFrame(intro, fg_color="transparent")
+        controls.pack(fill="x", padx=20, pady=(0, 18))
+        self.button(controls, "Choose files", self.browse_files, width=116).pack(
+            side="left"
+        )
+        self.button(controls, "Add folder", self.browse_folder, width=104).pack(
+            side="left", padx=8
+        )
+        self.label(controls, "Source files stay unchanged", 11, C["accent"]).pack(
+            side="right"
+        )
+        listing = ctk.CTkFrame(body, fg_color=C["panel"], corner_radius=12)
+        listing.grid(row=1, column=0, sticky="nsew", padx=(0, 16))
+        listing.columnconfigure(0, weight=1)
+        listing.rowconfigure(1, weight=1)
+        titlebar = ctk.CTkFrame(listing, fg_color="transparent")
+        titlebar.grid(row=0, column=0, sticky="ew", padx=18, pady=12)
+        self.queue_label = self.label(titlebar, "FILE QUEUE · 0", 12)
+        self.queue_label.pack(side="left")
+        self.button(
+            titlebar, "Clear finished", self.clear_finished, width=106, height=28
+        ).pack(side="right")
+        self.listing = ctk.CTkScrollableFrame(listing, fg_color="transparent")
+        self.listing.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 8))
+        self.listing.columnconfigure(0, weight=1)
+        self.empty = self.label(
+            self.listing,
+            "Your next dataset starts here.\nAdd a file to inspect a preview and prepare its exports.",
+            14,
+            C["muted"],
+        )
+        self.empty.grid(row=0, column=0, pady=50)
+        self._settings(body)
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=2, column=0, sticky="ew", padx=22, pady=(0, 12))
+        self.summary = self.label(
+            footer, "Ready when you are · Models are off", 12, C["muted"]
+        )
+        self.summary.pack(side="left")
+        self.start_button = self.button(
+            footer, "Prepare datasets", self.start, primary=True, width=190, height=42
+        )
+        self.start_button.pack(side="right")
+        self.stop_button = self.button(
+            footer,
+            "Stop queued files",
+            self.stop,
+            width=150,
+            height=42,
+            state="disabled",
+        )
+        self.stop_button.pack(side="right", padx=10)
+        self.log = ctk.CTkTextbox(
+            self,
+            height=105,
+            fg_color=C["panel"],
+            text_color=C["muted"],
+            font=("Consolas", 10),
+            corner_radius=10,
+        )
+        self.log.grid(row=3, column=0, sticky="ew", padx=22, pady=(0, 18))
+        self.log.configure(state="disabled")
 
-    def _remove_entry(self, entry: FileEntry):
-        if entry.status == FileEntry.PROCESSING:
+    def _settings(self, body):
+        panel = ctk.CTkScrollableFrame(
+            body, width=264, fg_color=C["panel"], corner_radius=12
+        )
+        panel.grid(row=0, column=1, rowspan=2, sticky="nsew")
+        self.label(panel, "PREPARATION SETTINGS", 12, C["accent"]).pack(
+            anchor="w", padx=12, pady=(16, 14)
+        )
+        self.label(panel, "Output formats", 12).pack(anchor="w", padx=12)
+        self.csv = ctk.BooleanVar(value=True)
+        self.excel = ctk.BooleanVar(value=False)
+        self.partitions = ctk.BooleanVar(value=True)
+        self.report = ctk.BooleanVar(value=True)
+        self.deduplicate = ctk.BooleanVar(value=False)
+        self.ml = ctk.BooleanVar(value=False)
+        self.dl = ctk.BooleanVar(value=False)
+        self.impute = ctk.BooleanVar(value=False)
+        for text, var in (
+            ("CSV · Power BI import", self.csv),
+            ("Formatted Excel workbook", self.excel),
+            ("Accepted + review partitions", self.partitions),
+            ("HTML + JSON audit reports", self.report),
+        ):
+            ctk.CTkCheckBox(
+                panel,
+                text=text,
+                variable=var,
+                text_color=C["text"],
+                font=("Segoe UI", 11),
+                fg_color=C["accent"],
+                checkmark_color=C["bg"],
+                checkbox_width=17,
+                checkbox_height=17,
+            ).pack(anchor="w", padx=12, pady=6)
+        self.label(panel, "Destination folder", 12).pack(
+            anchor="w", padx=12, pady=(18, 5)
+        )
+        self.output = ctk.StringVar(value=str(Path(__file__).parent / "reports"))
+        ctk.CTkEntry(
+            panel,
+            textvariable=self.output,
+            width=244,
+            fg_color=C["card"],
+            border_color=C["border"],
+        ).pack(padx=12)
+        self.button(
+            panel, "Choose destination", self.pick_output, height=28, width=244
+        ).pack(padx=12, pady=6)
+        self.label(panel, "Schema & locale", 12).pack(anchor="w", padx=12, pady=(14, 5))
+        self.schema_label = self.label(
+            panel, "Automatic · conservative defaults", 10, C["muted"]
+        )
+        self.schema_label.pack(anchor="w", padx=12)
+        self.button(
+            panel, "Load JSON configuration", self.pick_config, height=28, width=244
+        ).pack(padx=12, pady=6)
+        self.sheet = ctk.StringVar(value="0")
+        self.label(panel, "Excel sheet · name or index", 10, C["muted"]).pack(
+            anchor="w", padx=12
+        )
+        ctk.CTkEntry(
+            panel,
+            textvariable=self.sheet,
+            width=244,
+            fg_color=C["card"],
+            border_color=C["border"],
+        ).pack(padx=12, pady=5)
+        self.label(panel, "Optional transformations", 12).pack(
+            anchor="w", padx=12, pady=(14, 5)
+        )
+        for text, var in (
+            ("Remove exact duplicate rows", self.deduplicate),
+            ("Statistical outlier detection", self.ml),
+            ("Fill missing values with estimates", self.impute),
+            ("Use trained anomaly model", self.dl),
+        ):
+            ctk.CTkCheckBox(
+                panel,
+                text=text,
+                variable=var,
+                text_color=C["muted"],
+                font=("Segoe UI", 10),
+                checkbox_width=16,
+                checkbox_height=16,
+            ).pack(anchor="w", padx=12, pady=6)
+        self.label(
+            panel,
+            "Missing values stay visible by default.\nAnomaly models require separate training.",
+            10,
+            C["muted"],
+            justify="left",
+        ).pack(anchor="w", padx=12, pady=(5, 16))
+
+    def add_files(self, paths):
+        if self.running:
             return
-        card = self._cards.pop(id(entry), None)
-        if card:
-            card.destroy()
-        self._entries.remove(entry)
-        # re-grid remaining cards
-        for i, e in enumerate(self._entries):
-            c = self._cards.get(id(e))
-            if c:
-                c.grid(row=i, column=0, sticky="ew", pady=4)
-        self.lbl_queue_count.configure(
-            text=f"Files Queue  ({len(self._entries)} files)")
-        self._refresh_empty_label()
-        self._refresh_stats()
+        existing = {e.path for e in self.entries}
+        for path in paths:
+            path = Path(path).resolve()
+            if path not in existing and supported(path):
+                entry = FileEntry(path)
+                self.entries.append(entry)
+                self.cards[id(entry)] = FileCard(self.listing, entry, self)
+                existing.add(path)
+        self.reflow()
 
-    def _clear_all(self):
-        if self._is_cleaning:
-            messagebox.showwarning("Cleaning in progress",
-                                   "Wait for cleaning to finish before clearing.")
-            return
-        for card in list(self._cards.values()):
-            card.destroy()
-        self._cards.clear()
-        self._entries.clear()
-        self._refresh_empty_label()
-        self._refresh_stats()
-        self.lbl_queue_count.configure(text="Files Queue  (0 files)")
+    def reflow(self):
+        self.empty.grid_remove()
+        for i, entry in enumerate(self.entries):
+            self.cards[id(entry)].grid(row=i, column=0, sticky="ew", padx=6, pady=5)
+        if not self.entries:
+            self.empty.grid(row=0, column=0, pady=50)
+        self.queue_label.configure(text=f"FILE QUEUE · {len(self.entries)}")
 
-    def _refresh_empty_label(self):
-        if self._entries:
-            self.lbl_empty.grid_forget()
-        else:
-            self.lbl_empty.grid(row=0, column=0, pady=40)
+    def drop(self, event):
+        self.add_files([Path(p) for p in self.tk.splitlist(event.data)])
 
-    # ── cleaning ──────────────────────────────────────────────────────────────
-    def _start_cleaning(self):
-        pending = [e for e in self._entries if e.status == FileEntry.QUEUED]
-        if not pending:
-            messagebox.showinfo("Nothing to clean",
-                                "Add files first and make sure they are in Queued state.")
-            return
-        if not (self.settings.want_csv or self.settings.want_excel):
-            messagebox.showwarning("No output format",
-                                   "Select at least CSV or Excel in Settings.")
-            return
+    def browse_files(self):
+        extensions = " ".join("*" + ext for ext in sorted(SUPPORTED_EXTENSIONS))
+        paths = filedialog.askopenfilenames(
+            title="Select datasets",
+            filetypes=[("Datasets", extensions), ("All files", "*.*")],
+        )
+        self.add_files(paths)
 
-        self._is_cleaning = True
-        self.btn_clean.configure(state="disabled", text="⏳  Cleaning…")
-        self._total_rows_cleaned = 0
+    def browse_folder(self):
+        if path := filedialog.askdirectory(title="Select dataset folder"):
+            destination = Path(self.output.get()).resolve()
+            self.add_files(
+                discover_dataset_files(Path(path), excluded_dirs=(destination,))
+            )
 
-        t = threading.Thread(target=self._clean_worker,
-                             args=(pending,), daemon=True)
-        t.start()
+    def remove(self, entry):
+        if not self.running:
+            self.cards.pop(id(entry)).destroy()
+            self.entries.remove(entry)
+            self.reflow()
 
-    def _clean_worker(self, entries: List[FileEntry]):
-        from src.cleaner import HybridCleaner
+    def clear_finished(self):
+        for entry in list(self.entries):
+            if entry.status not in {"Queued", "Preparing"}:
+                self.remove(entry)
 
-        for entry in entries:
-            self._ui_post(lambda e=entry: self._set_status(e, FileEntry.PROCESSING))
-            self._ui_post(lambda msg=f"→ Starting: {entry.path.name}":
-                          self.log_panel.append(msg))
+    def pick_output(self):
+        if path := filedialog.askdirectory(title="Output folder"):
+            self.output.set(path)
 
+    def pick_config(self):
+        if path := filedialog.askopenfilename(
+            filetypes=[("JSON configuration", "*.json")]
+        ):
             try:
-                out_dir = self.settings.output_dir
-                out_dir.mkdir(parents=True, exist_ok=True)
+                config = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+                if not isinstance(config, dict):
+                    raise ValueError("Configuration must be an object")
+                self.schema_config = config
+                self.schema_label.configure(text=Path(path).name)
+            except (ValueError, OSError) as exc:
+                messagebox.showerror("Configuration", str(exc))
 
-                config = {
-                    "generate_report": self.settings.want_html,
-                }
-                cleaner = HybridCleaner(config=config, output_dir=out_dir)
+    def config_snapshot(self):
+        config = copy.deepcopy(self.schema_config)
+        config.update(
+            apply_ml=self.ml.get() or self.impute.get(),
+            apply_dl=self.dl.get(),
+            impute_missing=self.impute.get(),
+            generate_report=self.report.get(),
+            report_formats=["html", "json"],
+        )
+        config.setdefault("rules", {})["remove_duplicates"] = self.deduplicate.get()
+        config.setdefault("export", {}).update(
+            export_mode="both" if self.partitions.get() else "single",
+            include_csv=self.csv.get(),
+            include_excel=self.excel.get(),
+        )
+        sheet = self.sheet.get().strip()
+        config.setdefault("load", {})["sheet_name"] = (
+            int(sheet) if sheet.isdigit() else sheet
+        )
+        return config
 
-                # intercept logger to forward to GUI log
-                self._attach_log_forwarder(cleaner)
-
-                # stage updates
-                def prog(pct, msg="", e=entry):
-                    e.progress = pct
-                    self._ui_post(lambda c=self._cards.get(id(e)): c and c.refresh())
-                    if msg:
-                        self._ui_post(lambda m=msg: self.log_panel.append("  " + m))
-
-                prog(10, "Stage 1: Profiling data…")
-                result = cleaner.clean_file(str(entry.path))
-
-                if not result.success:
-                    raise RuntimeError(result.error_message or "Unknown error")
-
-                prog(90, "Saving outputs…")
-
-                # handle output format choices
-                if not self.settings.want_csv and result.cleaned_csv_path and \
-                   result.cleaned_csv_path.exists():
-                    result.cleaned_csv_path.unlink(missing_ok=True)
-                    result.cleaned_csv_path = None
-
-                if self.settings.want_excel and result.cleaned_excel_path is None:
-                    # force-generate excel if not already saved
-                    from src.utils import save_dataset
-                    import pandas as pd
-                    if result.cleaned_csv_path and result.cleaned_csv_path.exists():
-                        df = pd.read_csv(result.cleaned_csv_path)
-                        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        base = out_dir / f"{entry.path.stem}_cleaned_{ts}"
-                        _, excel_p = save_dataset(df, base, include_excel=True)
-                        result.cleaned_excel_path = excel_p
-
-                # markdown report
-                md_path = None
-                if self.settings.want_md:
-                    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    md_out = out_dir / f"{entry.path.stem}_cleaned_{ts}_report"
-                    md_path = generate_markdown_report(result, md_out)
-
-                entry.result     = result
-                entry.csv_path   = result.cleaned_csv_path
-                entry.excel_path = result.cleaned_excel_path if self.settings.want_excel else None
-                entry.html_path  = result.report_path
-                entry.md_path    = md_path
-
-                rows = result.original_profile.rows if result.original_profile else 0
-                self._total_rows_cleaned += rows
-
-                prog(100)
-                self._ui_post(lambda e=entry: self._set_status(e, FileEntry.DONE))
-                self._ui_post(lambda n=entry.path.name, r=result:
-                    self.log_panel.append(
-                        f"✅ {n} — {r.rows_removed:,} rows removed, "
-                        f"{r.values_imputed:,} values imputed, "
-                        f"{r.anomalies_flagged:,} anomalies flagged",
-                    ))
-
-            except Exception as exc:
-                entry.error_msg = str(exc)
-                self._ui_post(lambda e=entry: self._set_status(e, FileEntry.ERROR))
-                self._ui_post(lambda n=entry.path.name, err=str(exc):
-                    self.log_panel.append(f"❌ {n}: {err}"))
-
-        self._ui_post(self._on_cleaning_done)
-
-    def _attach_log_forwarder(self, cleaner):
-        """Forward logger messages to GUI log panel."""
-        import logging
-
-        class GUIHandler(logging.Handler):
-            def __init__(self_, app):
-                super().__init__()
-                self_.app = app
-
-            def emit(self_, record):
-                msg = record.getMessage()
-                # strip rich markup
-                import re
-                msg = re.sub(r"\[/?[^\]]*\]", "", msg).strip()
-                if msg:
-                    self_.app._ui_post(lambda m=msg: self_.app.log_panel.append(m))
-
-        logger = logging.getLogger("hybrid_cleaner")
-        handler = GUIHandler(self)
-        handler.setLevel(logging.INFO)
-        logger.addHandler(handler)
-        # store reference so we can remove it later
-        if not hasattr(self, "_log_handlers"):
-            self._log_handlers = []
-        self._log_handlers.append((logger, handler))
-
-    def _set_status(self, entry: FileEntry, status: str):
-        entry.status = status
-        card = self._cards.get(id(entry))
-        if card:
-            card.refresh()
-        self._refresh_stats()
-
-    def _on_cleaning_done(self):
-        self._is_cleaning = False
-        self.btn_clean.configure(state="normal", text="🚀  START CLEANING")
-        done  = sum(1 for e in self._entries if e.status == FileEntry.DONE)
-        err   = sum(1 for e in self._entries if e.status == FileEntry.ERROR)
-        self.log_panel.append(
-            f"🏁 Batch complete — {done} succeeded, {err} failed. "
-            f"Total rows processed: {self._total_rows_cleaned:,}")
-        self._refresh_stats()
-        # detach log handlers
-        for logger, handler in getattr(self, "_log_handlers", []):
-            logger.removeHandler(handler)
-        self._log_handlers = []
-
-    # ── helpers ───────────────────────────────────────────────────────────────
-    def _refresh_stats(self):
-        q = sum(1 for e in self._entries if e.status == FileEntry.QUEUED)
-        p = sum(1 for e in self._entries if e.status == FileEntry.PROCESSING)
-        d = sum(1 for e in self._entries if e.status == FileEntry.DONE)
-        err = sum(1 for e in self._entries if e.status == FileEntry.ERROR)
-        self.stats_bar.update_stats(q, p, d, err, self._total_rows_cleaned or "—")
-
-    def _ui_post(self, fn):
-        """Thread-safe UI update."""
-        self._ui_queue.put(fn)
-
-    def _poll_ui(self):
-        """Drain the UI queue every 50 ms."""
+    def start(self):
+        if self.running:
+            return
+        pending = [e for e in self.entries if e.status == "Queued"]
+        if not pending:
+            messagebox.showinfo(
+                "Add a dataset", "Choose a file before preparing datasets."
+            )
+            return
+        if not self.csv.get() and not self.excel.get():
+            messagebox.showerror("Output format", "Select CSV, Excel, or both.")
+            return
+        config = self.config_snapshot()
+        output = Path(self.output.get()).expanduser().resolve()
         try:
-            while True:
-                fn = self._ui_queue.get_nowait()
-                fn()
-        except queue.Empty:
-            pass
-        self.after(50, self._poll_ui)
+            output.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Output folder", str(exc))
+            return
+        self.running = True
+        self.cancel.clear()
+        self.start_button.configure(state="disabled")
+        self.stop_button.configure(state="normal")
+        self.summary.configure(
+            text="Preparing · uncertain values are retained for review"
+        )
+        for card in self.cards.values():
+            card.refresh()
+        threading.Thread(
+            target=self.worker, args=(pending, config, output), daemon=True
+        ).start()
 
-    def _open_path(self, path: Optional[Path]):
-        if path and path.exists():
-            os.startfile(str(path))
-        else:
-            messagebox.showwarning("Not found", "File not found or not generated.")
+    def worker(self, entries, config, output):
+        # No Tk variables or widgets are read on this thread.
+        try:
+            with ThreadPoolExecutor(
+                max_workers=1 if config["apply_dl"] else min(2, len(entries))
+            ) as executor:
+                self.executor = executor
+                futures = [
+                    executor.submit(self.prepare, entry, copy.deepcopy(config), output)
+                    for entry in entries
+                ]
+                for future in as_completed(futures):
+                    future.result()
+        except Exception as exc:
+            self.events.put(("log", f"Preparation interrupted: {exc}"))
+        finally:
+            self.executor = None
+            self.events.put(("finished", None))
 
-    def _open_html(self, path: Optional[Path]):
-        if path and path.exists():
-            webbrowser.open(path.as_uri())
-        else:
-            messagebox.showwarning("Not found", "HTML report not found.")
+    def prepare(self, entry, config, output):
+        if self.cancel.is_set():
+            return
+        self.events.put(("status", (entry, "Preparing")))
+        try:
+            result = HybridCleaner(config, output).clean_file(str(entry.path))
+            self.events.put(("result", (entry, result)))
+        except Exception as exc:
+            self.events.put(("error", (entry, str(exc))))
 
-    def _toggle_theme(self):
-        current = ctk.get_appearance_mode()
-        new_mode = "light" if current == "Dark" else "dark"
-        ctk.set_appearance_mode(new_mode)
-        self.theme_btn.configure(text="🌙 Dark" if new_mode == "light" else "☀ Light")
+    def stop(self):
+        self.cancel.set()
+        self.stop_button.configure(state="disabled")
+        self.summary.configure(
+            text="Finishing active files · queued files will stay queued"
+        )
+
+    def poll(self):
+        # Bound each drain to keep a busy logger from starving Tk events.
+        for _ in range(100):
+            try:
+                event, payload = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if event == "log":
+                self.log.configure(state="normal")
+                self.log.insert("end", payload + "\n")
+                if int(self.log.index("end-1c").split(".")[0]) > 1000:
+                    self.log.delete("1.0", "200.0")
+                self.log.see("end")
+                self.log.configure(state="disabled")
+            elif event == "status":
+                entry, entry.status = payload
+                self.cards[id(entry)].refresh()
+            elif event in {"result", "error"}:
+                entry, value = payload
+                if event == "result" and value.success:
+                    entry.result = value
+                    entry.status = "Review needed" if value.review_rows else "Prepared"
+                else:
+                    entry.error = value.error_message if event == "result" else value
+                    entry.status = "Failed"
+                self.cards[id(entry)].refresh()
+            elif event == "finished":
+                self.running = False
+                self.start_button.configure(state="normal")
+                self.stop_button.configure(state="disabled")
+                for card in self.cards.values():
+                    card.refresh()
+                done = [e for e in self.entries if e.result]
+                self.summary.configure(
+                    text=f"{len(done)} prepared · {sum(e.result.review_rows for e in done):,} rows need review"
+                )
+        self.poll_id = self.after(50, self.poll)
+
+    def preview(self, entry):
+        try:
+            config = self.config_snapshot()
+            table = load_dataset(
+                entry.path, max_rows=20, silent=True, **config.get("load", {})
+            )
+            window = ctk.CTkToplevel(self)
+            window.title("Source preview · " + entry.path.name)
+            window.geometry("920x420")
+            self.label(
+                window, "Source preview · first 20 rows · no cleaning applied", 14
+            ).pack(padx=18, pady=14)
+            frame = ctk.CTkFrame(window)
+            frame.pack(fill="both", expand=True, padx=18, pady=(0, 18))
+            frame.columnconfigure(0, weight=1)
+            frame.rowconfigure(0, weight=1)
+            tree = ttk.Treeview(
+                frame,
+                columns=[str(i) for i in range(len(table.columns))],
+                show="headings",
+            )
+            tree.grid(row=0, column=0, sticky="nsew")
+            for i, name in enumerate(table.columns):
+                tree.heading(str(i), text=str(name))
+                tree.column(str(i), width=150)
+            for row in table.itertuples(index=False, name=None):
+                tree.insert("", "end", values=[str(value) for value in row])
+            vertical = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+            horizontal = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+            vertical.grid(row=0, column=1, sticky="ns")
+            horizontal.grid(row=1, column=0, sticky="ew")
+            tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        except Exception as exc:
+            messagebox.showerror("Source preview", str(exc))
+
+    def show_outputs(self, entry):
+        window = ctk.CTkToplevel(self)
+        window.title("Prepared outputs · " + entry.path.name)
+        window.geometry("540x500")
+        panel = ctk.CTkScrollableFrame(window, fg_color=C["panel"])
+        panel.pack(fill="both", expand=True, padx=18, pady=18)
+        self.label(panel, "Review, reconcile, then import into Power BI.", 14).pack(
+            pady=(4, 14)
+        )
+        for label, attr in (
+            ("Complete CSV", "cleaned_csv_path"),
+            ("Complete Excel", "cleaned_excel_path"),
+            ("Accepted CSV", "strict_csv_path"),
+            ("Accepted Excel", "strict_excel_path"),
+            ("Review CSV", "review_csv_path"),
+            ("Review Excel", "review_excel_path"),
+            ("Audit report", "report_path"),
+            ("Power BI import manifest", "powerbi_manifest_path"),
+        ):
+            path = getattr(entry.result, attr)
+            if path:
+                self.button(
+                    panel, label, lambda p=path: self.open_path(p), width=450
+                ).pack(pady=5)
+
+    def open_path(self, path):
+        try:
+            if path.suffix == ".html":
+                webbrowser.open(path.resolve().as_uri())
+            elif os.name == "nt":
+                os.startfile(str(path))
+            else:
+                webbrowser.open(path.resolve().as_uri())
+        except OSError as exc:
+            messagebox.showerror("Open output", str(exc))
+
+    def close(self):
+        if self.running:
+            messagebox.showinfo(
+                "Preparation is active",
+                "Use Stop queued files and wait for active files to finish before closing.",
+            )
+            return
+        self.after_cancel(self.poll_id)
+        self.logger.removeHandler(self.handler)
+        self.handler.close()
+        self.destroy()
 
 
-# ── tiny 16×16 transparent icon (base64 PNG) so no external file needed ──────
-_ICON_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAABmJLR0QA/wD/AP+gvaeTAAAA"
-    "AAAASUVORK5CYII="
-)
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# ENTRY POINT
-# ══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
-    app = CleanIqApp()
-    app.mainloop()
-
+    CleanIqApp().mainloop()

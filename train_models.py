@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Hybrid Intelligent Dataset Cleaner - Model Training (SaaS-Grade)
+Hybrid Intelligent Dataset Cleaner - Explicit Optional Model Training
 
 Usage:
     python train_models.py
@@ -40,48 +40,46 @@ Examples:
 
 Place your clean reference datasets in data/training/ before running.
 Subfolders are scanned recursively - no need to flatten your data.
-If no training data exists, sample datasets will be created automatically.
-        """
+Provide representative clean reference files before training.
+        """,
     )
 
     parser.add_argument(
-        '--training-dir',
+        "--training-dir",
         type=str,
         default=None,
-        help='Directory containing clean training data (default: data/training/)'
+        help="Directory containing clean training data (default: data/training/)",
     )
 
     parser.add_argument(
-        '--no-synthetic',
-        action='store_true',
-        help='Skip synthetic dirty data generation'
+        "--no-synthetic",
+        action="store_true",
+        help="Skip synthetic dirty data generation",
     )
 
     parser.add_argument(
-        '--max-rows',
+        "--max-rows",
         type=int,
         default=None,
-        help='Max rows per file to load (default: None for all rows). Set higher for more accuracy at cost of memory.'
+        help="Max rows per file to load (default: None for all rows). Set higher for more accuracy at cost of memory.",
     )
 
     parser.add_argument(
-        '--max-rows-per-schema',
+        "--max-rows-per-schema",
         type=int,
         default=None,
-        help='Maximum total rows to keep per schema during training (default: None for all rows).'
+        help="Maximum total rows to keep per schema during training (default: None for all rows).",
     )
 
     parser.add_argument(
-        '--max-files',
+        "--max-files",
         type=int,
         default=None,
-        help='Optional limit on number of training files to process.'
+        help="Optional limit on number of training files to process.",
     )
 
     parser.add_argument(
-        '-v', '--verbose',
-        action='store_true',
-        help='Enable verbose logging'
+        "-v", "--verbose", action="store_true", help="Enable verbose logging"
     )
 
     return parser.parse_args()
@@ -93,15 +91,26 @@ def main():
 
     # Setup logging
     import logging
+
     log_level = logging.DEBUG if args.verbose else logging.INFO
     setup_logging(log_level=log_level, log_name="trainer")
 
     console.print("")
-    console.print("[bold magenta]╔══════════════════════════════════════════════════════════╗[/]")
-    console.print("[bold magenta]║   HYBRID INTELLIGENT DATASET CLEANER - SaaS TRAINING    ║[/]")
-    console.print("[bold magenta]╚══════════════════════════════════════════════════════════╝[/]")
-    console.print(f"[dim]  Max rows per file: {'All' if args.max_rows is None else f'{args.max_rows:,}'}[/]")
-    console.print(f"[dim]  Max rows per schema: {'All' if args.max_rows_per_schema is None else f'{args.max_rows_per_schema:,}'}[/]")
+    console.print(
+        "[bold magenta]╔══════════════════════════════════════════════════════════╗[/]"
+    )
+    console.print(
+        "[bold magenta]║   HYBRID INTELLIGENT DATASET CLEANER - MODEL TRAINING    ║[/]"
+    )
+    console.print(
+        "[bold magenta]╚══════════════════════════════════════════════════════════╝[/]"
+    )
+    console.print(
+        f"[dim]  Max rows per file: {'All' if args.max_rows is None else f'{args.max_rows:,}'}[/]"
+    )
+    console.print(
+        f"[dim]  Max rows per schema: {'All' if args.max_rows_per_schema is None else f'{args.max_rows_per_schema:,}'}[/]"
+    )
     if args.max_files:
         console.print(f"[dim]  Max files: {args.max_files:,}[/]")
     console.print("[dim]  Recursive subfolder scanning: enabled[/]")
@@ -117,27 +126,33 @@ def main():
             generate_synthetic=not args.no_synthetic,
             max_rows_per_file=args.max_rows,
             max_rows_per_schema=args.max_rows_per_schema,
-            max_files=args.max_files
+            max_files=args.max_files,
         )
 
         # Print results
         console.print("")
-        if results['classical_ml_trained'] and results['deep_learning_trained']:
+        if results["classical_ml_trained"] and results["deep_learning_trained"]:
             console.print("[bold green]✓ Training completed successfully![/]")
             console.print("")
             console.print("[bold]Trained models saved to:[/]")
             console.print("  • Classical ML: models/classical/")
             console.print("  • Deep Learning: models/deep_learning/")
             console.print(f"  • Total files processed: {results['datasets_processed']}")
-            console.print(f"  • Total rows trained on: {results.get('total_rows_trained', 0):,}")
-            console.print(f"  • Schema diversity: {results.get('schema_diversity', 0)} unique layouts")
+            console.print(
+                f"  • Total rows trained on: {results.get('total_rows_trained', 0):,}"
+            )
+            console.print(
+                f"  • Schema diversity: {results.get('schema_diversity', 0)} unique layouts"
+            )
             console.print("")
-            console.print("[dim]You can now run: python run_cleaner.py <your_file.csv>[/]")
+            console.print(
+                "[dim]You can now run: python run_cleaner.py <your_file.csv>[/]"
+            )
             sys.exit(0)
         else:
             console.print("[yellow]⚠ Training completed with some issues[/]")
-            if results['errors']:
-                for error in results['errors']:
+            if results["errors"]:
+                for error in results["errors"]:
                     console.print(f"  • {error}")
             sys.exit(1)
 

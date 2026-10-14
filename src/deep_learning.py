@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple, Union, cast
 import importlib
 import logging
-import warnings
 
 import numpy as np
 import pandas as pd
@@ -16,9 +15,6 @@ import joblib
 
 from .utils import get_logger, infer_column_type, MODELS_DIR
 
-# Suppress PyOD/torch warnings
-warnings.filterwarnings('ignore', category=UserWarning)
-warnings.filterwarnings('ignore', category=FutureWarning)
 
 # Try to import PyOD
 PYOD_IMPORT_ERROR: Optional[str] = None
@@ -37,17 +33,17 @@ def _get_best_device() -> str:
     """Detect the best available compute device (CUDA GPU > CPU)."""
     try:
         import torch
+
         if torch.cuda.is_available():
             name = torch.cuda.get_device_name(0)
-            vram = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            vram = torch.cuda.get_device_properties(0).total_memory / (1024**3)
             logging.getLogger("hybrid_cleaner").info(
                 f"[bold green]GPU detected:[/] {name} ({vram:.1f} GB VRAM) — using CUDA"
             )
-            return 'cuda'
+            return "cuda"
     except Exception:
         pass
-    return 'cpu'
-
+    return "cpu"
 
 
 class DeepAnomalyDetector:
@@ -64,7 +60,7 @@ class DeepAnomalyDetector:
         epochs: int = 100,
         batch_size: int = 64,
         model_dir: Optional[Path] = None,
-        device: Optional[str] = None
+        device: Optional[str] = None,
     ):
         """
         Initialize the deep anomaly detector.
@@ -88,9 +84,11 @@ class DeepAnomalyDetector:
         self.device = device if device is not None else _get_best_device()
 
         # GPU gets larger batch size for better throughput
-        if self.device == 'cuda' and batch_size == 64:
+        if self.device == "cuda" and batch_size == 64:
             self.batch_size = 512
-            self.logger.info("[bold green]GPU mode:[/] Batch size set to 512 for GPU throughput")
+            self.logger.info(
+                "[bold green]GPU mode:[/] Batch size set to 512 for GPU throughput"
+            )
         else:
             self.batch_size = batch_size
 
@@ -104,14 +102,13 @@ class DeepAnomalyDetector:
             error_hint = f" ({PYOD_IMPORT_ERROR})" if PYOD_IMPORT_ERROR else ""
             self.logger.warning(
                 "PyOD not available%s. Deep learning features disabled. "
-                "Install pyod, torch, and tqdm to enable autoencoder training." % error_hint
+                "Install pyod, torch, and tqdm to enable autoencoder training."
+                % error_hint
             )
 
     def _prepare_features(
-        self,
-        df: pd.DataFrame,
-        fit: bool = False
-    ) -> Optional[np.ndarray]:
+        self, df: pd.DataFrame, fit: bool = False
+    ) -> Tuple[Optional[np.ndarray], List[str]]:
         """
         Prepare DataFrame for deep learning by encoding and scaling.
 
@@ -123,47 +120,51 @@ class DeepAnomalyDetector:
             Prepared numpy array or None if failed
         """
         if df.empty:
-            return None
+            return None, []
 
+        if not fit and self.feature_names:
+            missing = set(self.feature_names) - set(df.columns)
+            if missing:
+                raise ValueError(f"Missing trained model features: {sorted(missing)}")
+            df = df[self.feature_names]
         prepared_cols = []
+        used_cols = []
 
         for col_idx, col in enumerate(df.columns):
             series: pd.Series = pd.Series(df.iloc[:, col_idx], copy=False)
             inferred = infer_column_type(series)  # type: ignore[arg-type]
 
-            if inferred == 'numeric':
+            if inferred == "numeric":
                 # Use numeric values directly
-                numeric = pd.to_numeric(series, errors='coerce')
+                numeric = pd.to_numeric(series, errors="coerce")
                 prepared_cols.append(np.asarray(numeric).reshape(-1, 1))
+                used_cols.append(col)
 
-            elif inferred in {'categorical', 'boolean'}:
+            elif inferred in {"categorical", "boolean"}:
                 # Encode categorical
                 if fit:
                     encoder = LabelEncoder()
                     # Handle NaN by converting to string
-                    values = series.fillna('__MISSING__').astype(str)
+                    values = series.fillna("__MISSING__").astype(str)
                     encoded = encoder.fit_transform(values)
                     self.encoders[col] = encoder
                 else:
                     if col in self.encoders:
-                        values = series.fillna('__MISSING__').astype(str)
-                        # Handle unseen categories
-                        known_classes = set(self.encoders[col].classes_)
-                        values = values.apply(
-                            lambda x: x if x in known_classes else '__UNKNOWN__'
-                        )
-                        try:
-                            encoded = self.encoders[col].transform(values)
-                        except ValueError:
-                            # If unknown categories, encode to max+1
-                            encoded = np.zeros(len(values))
+                        values = series.fillna("__MISSING__").astype(str)
+                        mapping = {
+                            value: i
+                            for i, value in enumerate(self.encoders[col].classes_)
+                        }
+                        encoded = values.map(mapping).fillna(-1).to_numpy()
+
                     else:
                         continue
 
                 prepared_cols.append(encoded.reshape(-1, 1))
+                used_cols.append(col)
 
         if not prepared_cols:
-            return None
+            return None, []
 
         # Combine all features
         X = np.hstack(prepared_cols)
@@ -177,10 +178,11 @@ class DeepAnomalyDetector:
         # Scale features
         if fit:
             X = self.scaler.fit_transform(X)
+            self.feature_names = used_cols
         else:
             X = self.scaler.transform(X)
 
-        return X
+        return X, used_cols
 
     # noinspection PyCallingNonCallable
     def fit(self, df: pd.DataFrame):
@@ -197,7 +199,7 @@ class DeepAnomalyDetector:
         self.logger.info("[bold cyan]Deep Learning:[/] Training autoencoder")
 
         # Prepare features
-        X = self._prepare_features(df, fit=True)
+        X, _ = self._prepare_features(df, fit=True)
 
         if X is None or X.shape[0] < 10:
             self.logger.warning("Insufficient data for deep learning training")
@@ -238,7 +240,7 @@ class DeepAnomalyDetector:
                 contamination=self.contamination,
                 preprocessing=False,  # Already preprocessed
                 device=self.device,
-                verbose=0
+                verbose=0,
             )
 
             # Train
@@ -254,35 +256,35 @@ class DeepAnomalyDetector:
     def detect_anomalies(
         self,
         df: pd.DataFrame,
-        return_scores: bool = False
-    ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
+        return_scores: bool = False,
+        return_contributors: bool = False,
+    ) -> Union[
+        np.ndarray,
+        Tuple[np.ndarray, np.ndarray],
+        Tuple[np.ndarray, np.ndarray, List[List[str]]],
+    ]:
         """
         Detect anomalies in new data.
 
         Args:
             df: DataFrame to analyze
             return_scores: Whether to also return anomaly scores
+            return_contributors: Whether to return top contributing columns per row
 
         Returns:
             Boolean array of anomalies (True = anomaly)
             If return_scores=True, also returns anomaly scores
+            If return_contributors=True, also returns list of contributing columns
         """
         if not PYOD_AVAILABLE or not self.is_fitted:
-            # Return no anomalies if not fitted
-            anomalies = np.zeros(len(df), dtype=bool)
-            if return_scores:
-                return anomalies, np.zeros(len(df))
-            return anomalies
+            raise ValueError("Anomaly detection requires PyOD and a fitted model")
 
         self.logger.info("[bold cyan]Deep Learning:[/] Detecting anomalies")
 
-        X = self._prepare_features(df, fit=False)
+        X, used_cols = self._prepare_features(df, fit=False)
 
         if X is None:
-            anomalies = np.zeros(len(df), dtype=bool)
-            if return_scores:
-                return anomalies, np.zeros(len(df))
-            return anomalies
+            raise ValueError("No compatible features for anomaly detection")
 
         try:
             # Get predictions
@@ -293,7 +295,25 @@ class DeepAnomalyDetector:
             anomalies = predictions == 1
 
             anomaly_count = anomalies.sum()
-            self.logger.info(f"  Detected {anomaly_count} anomalies ({anomaly_count/len(df)*100:.2f}%)")
+            self.logger.info(
+                f"  Detected {anomaly_count} anomalies ({anomaly_count / len(df) * 100:.2f}%)"
+            )
+
+            if return_contributors:
+                # Estimate contributors using naive feature-wise errors (X vs autoencoder output approximation or basic z-score if internal model not directly accessible)
+                # Since PyOD models don't always expose per-feature reconstruction error easily, we approximate using standardized X deviations
+                contributors = []
+                abs_X = np.abs(X)
+                for i in range(len(df)):
+                    if anomalies[i]:
+                        # Find indices of top 3 features with highest absolute standardized deviation
+                        top_idx = np.argsort(abs_X[i])[-3:][::-1]
+                        contributors.append(
+                            [used_cols[idx] for idx in top_idx if idx < len(used_cols)]
+                        )
+                    else:
+                        contributors.append([])
+                return anomalies, scores, contributors
 
             if return_scores:
                 return anomalies, scores
@@ -301,16 +321,14 @@ class DeepAnomalyDetector:
 
         except Exception as e:
             self.logger.error(f"Anomaly detection failed: {e}")
-            anomalies = np.zeros(len(df), dtype=bool)
-            if return_scores:
-                return anomalies, np.zeros(len(df))
-            return anomalies
+            raise RuntimeError("Anomaly inference failed; results withheld") from e
 
     def flag_anomalies(
         self,
         df: pd.DataFrame,
-        score_column: str = '_anomaly_score',
-        flag_column: str = '_deep_anomaly'
+        score_column: str = "_anomaly_score",
+        flag_column: str = "_deep_anomaly",
+        contributors_column: str = "_anomaly_contributors",
     ) -> pd.DataFrame:
         """
         Add anomaly flags and scores to DataFrame.
@@ -319,16 +337,20 @@ class DeepAnomalyDetector:
             df: DataFrame to analyze
             score_column: Name for anomaly score column
             flag_column: Name for anomaly flag column
+            contributors_column: Name for anomaly contributors column
 
         Returns:
             DataFrame with anomaly information added
         """
         result = df.copy()
 
-        anomalies, scores = self.detect_anomalies(df, return_scores=True)
+        anomalies, scores, contributors = self.detect_anomalies(
+            df, return_scores=True, return_contributors=True
+        )
 
         result[score_column] = scores
         result[flag_column] = anomalies
+        result[contributors_column] = [", ".join(c) for c in contributors]
 
         return result
 
@@ -341,13 +363,14 @@ class DeepAnomalyDetector:
         model_path = self.model_dir / filename
 
         state = {
-            'autoencoder': self.autoencoder,
-            'scaler': self.scaler,
-            'encoders': self.encoders,
-            'hidden_neurons': self.hidden_neurons,
-            'contamination': self.contamination,
-            'is_fitted': self.is_fitted,
-            'device': self.device
+            "feature_names": self.feature_names,
+            "autoencoder": self.autoencoder,
+            "scaler": self.scaler,
+            "encoders": self.encoders,
+            "hidden_neurons": self.hidden_neurons,
+            "contamination": self.contamination,
+            "is_fitted": self.is_fitted,
+            "device": self.device,
         }
 
         joblib.dump(state, model_path)
@@ -355,6 +378,9 @@ class DeepAnomalyDetector:
 
     def load_model(self, filename: str = "autoencoder_model.pkl") -> bool:
         """Load a trained model from disk."""
+        self.is_fitted = False
+        self.autoencoder = None
+        self.feature_names = []
         model_path = self.model_dir / filename
 
         if not model_path.exists():
@@ -364,13 +390,14 @@ class DeepAnomalyDetector:
         try:
             state = joblib.load(model_path)
 
-            self.autoencoder = state['autoencoder']
-            self.scaler = state['scaler']
-            self.encoders = state['encoders']
-            self.hidden_neurons = state['hidden_neurons']
-            self.contamination = state['contamination']
-            self.is_fitted = state['is_fitted']
-            self.device = state.get('device', _get_best_device())
+            self.feature_names = state.get("feature_names", [])
+            self.autoencoder = state["autoencoder"]
+            self.scaler = state["scaler"]
+            self.encoders = state["encoders"]
+            self.hidden_neurons = state["hidden_neurons"]
+            self.contamination = state["contamination"]
+            self.is_fitted = state["is_fitted"]
+            self.device = state.get("device") or _get_best_device()
 
             self.logger.info(f"Loaded deep learning model from {model_path}")
             return True
@@ -415,36 +442,37 @@ class PatternLearner:
         non_null = series.dropna()
 
         pattern = {
-            'dtype': str(series.dtype),
-            'inferred_type': inferred,
-            'null_rate': series.isna().sum() / len(series)
+            "dtype": str(series.dtype),
+            "inferred_type": inferred,
+            "null_rate": series.isna().sum() / len(series),
         }
 
-        if inferred == 'numeric':
-            numeric = pd.Series(pd.to_numeric(non_null, errors='coerce')).dropna()
+        if inferred == "numeric":
+            numeric = pd.Series(pd.to_numeric(non_null, errors="coerce")).dropna()
             if len(numeric) > 0:
-                pattern.update({
-                    'mean': numeric.mean(),
-                    'std': numeric.std(),
-                    'min': numeric.min(),
-                    'max': numeric.max(),
-                    'q1': numeric.quantile(0.25),
-                    'q3': numeric.quantile(0.75)
-                })
+                pattern.update(
+                    {
+                        "mean": numeric.mean(),
+                        "std": numeric.std(),
+                        "min": numeric.min(),
+                        "max": numeric.max(),
+                        "q1": numeric.quantile(0.25),
+                        "q3": numeric.quantile(0.75),
+                    }
+                )
 
-        elif inferred in {'categorical', 'text'}:
+        elif inferred in {"categorical", "text"}:
             if len(non_null) > 0:
-                pattern.update({
-                    'unique_values': set(non_null.astype(str).unique()[:100]),
-                    'avg_length': non_null.astype(str).str.len().mean()
-                })
+                pattern.update(
+                    {
+                        "unique_values": set(non_null.astype(str).unique()[:100]),
+                        "avg_length": non_null.astype(str).str.len().mean(),
+                    }
+                )
 
         return pattern
 
-    def detect_pattern_violations(
-        self,
-        df: pd.DataFrame
-    ) -> Dict[str, List[int]]:
+    def detect_pattern_violations(self, df: pd.DataFrame) -> Dict[str, List[int]]:
         """
         Detect values that violate learned patterns.
 
@@ -470,23 +498,23 @@ class PatternLearner:
         return violations
 
     def _check_column_violations(
-        self,
-        series: pd.Series,
-        pattern: Dict[str, Any]
+        self, series: pd.Series, pattern: Dict[str, Any]
     ) -> List[int]:
         """Check for pattern violations in a column."""
         violations = []
 
-        if pattern['inferred_type'] == 'numeric':
-            if 'min' in pattern and 'max' in pattern:
-                numeric = pd.Series(pd.to_numeric(series, errors='coerce'), index=series.index)
+        if pattern["inferred_type"] == "numeric":
+            if "min" in pattern and "max" in pattern:
+                numeric = pd.Series(
+                    pd.to_numeric(series, errors="coerce"), index=series.index
+                )
 
                 # Allow 50% expansion from learned range
-                range_size = pattern['max'] - pattern['min']
+                range_size = pattern["max"] - pattern["min"]
                 margin = range_size * 0.5
 
-                lower = pattern['min'] - margin
-                upper = pattern['max'] + margin
+                lower = pattern["min"] - margin
+                upper = pattern["max"] + margin
 
                 out_of_range = (numeric < lower) | (numeric > upper)
                 valid_outliers = out_of_range & numeric.notna()
@@ -496,8 +524,7 @@ class PatternLearner:
 
 
 def detect_deep_anomalies(
-    df: pd.DataFrame,
-    contamination: float = 0.05
+    df: pd.DataFrame, contamination: float = 0.05, fit_on_input: bool = False
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Convenience function to detect anomalies using deep learning.
@@ -513,7 +540,10 @@ def detect_deep_anomalies(
 
     # Try to load pre-trained model
     if not detector.load_model():
-        # Fit on current data (less ideal but functional)
+        if not fit_on_input:
+            raise ValueError(
+                "A trained model is required; fitting input data must be explicitly enabled"
+            )
         detector.fit(df)
 
     result = detector.detect_anomalies(df, return_scores=True)

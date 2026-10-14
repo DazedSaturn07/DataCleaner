@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cleaniq"
+version = "1.1.0"
+description = "Local dataset preparation for Power BI with optional statistical and anomaly models."
+dynamic = ["dependencies"]
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+packages = ["src"]
+py-modules = ["run_cleaner", "batch_cleaner", "train_models", "gui"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+cache_dir = "Archive/verification/pytest-cache"
+norecursedirs = [
+    "Archive",
+    "data",
+    "models",
+    "logs",
+    "reports",
+    "graphify-out",
+    "scratch",
+    "testtmp",
+    ".testtmp",
+    "output_debug",
+    "output_debug_dual",
+    ".venv",
+    "venv",
+    "build",
+    "dist",
+    ".git",
+    ".pytest_cache",
+    ".ruff_cache",
+]
+addopts = "-q --basetemp=Archive/verification/pytest-temp"
+
+[tool.ruff]
+cache-dir = "Archive/verification/ruff-cache"
+exclude = [
+    "Archive",
+    "data",
+    "models",
+    "logs",
+    "reports",
+    "graphify-out",
+    "scratch",
+    "testtmp",
+    ".venv",
+    "build",
+    "dist",
+]
+
+[tool.pyrefly]
+# Entry-point scripts (run_cleaner.py / batch_cleaner.py) add the project root
+# to sys.path and import the package as `src.*`. Tell Pyrefly the project root
+# is an import root so `src.cleaner` / `src.utils` resolve; otherwise its
+# src-layout heuristic picks `src/` and reports false "missing-import" errors.
+search-path = ["."]
+project-excludes = [
+    "**/Archive/**",
+    "**/data/**",
+    "**/models/**",
+    "**/reports/**",
+    "**/logs/**",
+    "**/scratch/**",
+    "**/testtmp/**",
+    "**/graphify-out/**",
+    "**/.venv/**",
+]

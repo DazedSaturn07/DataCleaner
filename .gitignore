@@ -1,91 +1,92 @@
-# Python
+# Python, packaging, editors
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
-
-# Virtual Environments
 .venv/
 venv/
-ENV/
-env/
-.virtualenv
-
-# Distribution / packaging
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
 *.egg-info/
-.installed.cfg
-*.egg
-
-# IDEs
-.vscode/
+build/
+dist/
 .idea/
-*.swp
-*.swo
-*~
-.DS_Store
-
-# Jupyter Notebook
-.ipynb_checkpoints
-
-# PyCharm
-.idea/
-
-# VS Code
 .vscode/
-
-# Environment variables
 .env
-.env.local
-.env.*.local
-
-# OS
-Thumbs.db
+.env.*
 .DS_Store
+Thumbs.db
 
-# Logs
-logs/
-*.log
-
-# Trained Models
-models/
-*.pkl
-*.h5
-*.pth
-*.onnx
-*.pb
-
-# Data files (exclude by default for security)
+# Private inputs, learned artifacts and generated results
 data/
+models/
+reports/
+logs/
 *.csv
+*.tsv
 *.xlsx
 *.xls
-!README.md
+*.parquet
+*.pq
+*.feather
+*.ftr
+*.xes
+*.xes.gz
+*.json
+*.jsonl
+*.ndjson
+*.pkl
+*.pickle
+*.pth
+*.pt
+*.h5
+*.hdf
+*.hdf5
+*.safetensors
+*.npz
+*.npy
+*.onnx
 
-# Reports (generated outputs)
-reports/
+# Local archive (never committed)
+/Archive/
 
-# Testing
+# Local audit, recovery snapshots, caches and agent files
+scratch/
+testtmp/
+.testtmp/
+.pytest-basetemp/
 .pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/
-
-# Temporary files
+output_debug/
+output_debug_dual/
+graphify-out/
+.graphifyignore
+.agents/
 *.tmp
 *.bak
 
-# Ruff cache
-.ruff_cache/
+# One public documentation entry point (tracked files require explicit removal)
+*.md
+!/README.md
 
+# Local text inputs and runtime output (keep the dependency lists)
+*.txt
+!/requirements.txt
+!/requirements-dev.txt
+!/requirements-ml.txt
+*.log
+*.stdout
+*.stderr
+
+# Credentials and private bundles
+.aws/
+.codex/
+.git-credentials
+credentials/
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.zip
+*.7z
+*.tar
+*.tar.gz

@@ -16,6 +16,26 @@ import joblib
 
 from .utils import get_logger, infer_column_type, MODELS_DIR
 
+
+def _series_at(df: pd.DataFrame, col_idx: int) -> pd.Series:
+    """Return a Series by position, including when labels are duplicated."""
+    return next(iter(df.take([col_idx], axis=1).items()))[1]
+
+
+def _replace_column_at(
+    df: pd.DataFrame, col_idx: int, values: pd.Series
+) -> pd.DataFrame:
+    """Return a copy of df with one positional column replaced, allowing dtype changes."""
+    replacement = pd.Series(values, index=df.index, name=df.columns[col_idx])
+    columns = []
+    for idx in range(len(df.columns)):
+        columns.append(replacement if idx == col_idx else _series_at(df, idx).copy())
+
+    result = pd.concat(columns, axis=1)
+    result.columns = df.columns
+    return result
+
+
 # ============================================================================
 # COLUMN IMPORTANCE SCORER
 # ============================================================================
@@ -76,7 +96,9 @@ class ColumnImportanceScorer:
         score += completeness * 25
 
         # Factor 2: Uniqueness/Information content (0-15 points)
-        unique_ratio = series.nunique() / len(series.dropna()) if len(series.dropna()) > 0 else 0
+        unique_ratio = (
+            series.nunique() / len(series.dropna()) if len(series.dropna()) > 0 else 0
+        )
 
         if unique_ratio == 1:  # Likely ID column
             score += 15
@@ -95,16 +117,13 @@ class ColumnImportanceScorer:
 
         # Factor 4: Data type appropriateness (0-5 points)
         inferred = infer_column_type(series)
-        if inferred != 'empty':
+        if inferred != "empty":
             score += 5
 
         # Normalize to 0-100
         return max(0, min(100, score))
 
-    def get_low_importance_columns(
-        self,
-        threshold: float = 30.0
-    ) -> List[str]:
+    def get_low_importance_columns(self, threshold: float = 30.0) -> List[str]:
         """
         Get columns that have low importance scores.
 
@@ -114,7 +133,9 @@ class ColumnImportanceScorer:
         Returns:
             List of low importance column names
         """
-        return [col for col, score in self.importance_scores.items() if score < threshold]
+        return [
+            col for col, score in self.importance_scores.items() if score < threshold
+        ]
 
 
 # ============================================================================
@@ -131,7 +152,9 @@ class SmartImputer:
         self.strategies: Dict[str, str] = {}
         self.imputers: Dict[str, SimpleImputer] = {}
         self.column_stats: Dict[str, Dict[str, Any]] = {}
-        self.imputed_rows: Dict[str, List[int]] = {}  # Track which rows were imputed per column
+        self.imputed_rows: Dict[
+            str, List[int]
+        ] = {}  # Track which rows were imputed per column
 
     def fit(self, df: pd.DataFrame):
         """
@@ -141,13 +164,17 @@ class SmartImputer:
             df: DataFrame to fit on
         """
         self.logger.info("[bold cyan]Smart Imputer:[/] Fitting imputation strategies")
+        self.strategies = {}
+        self.imputers = {}
+        self.column_stats = {}
+        self.imputed_rows = {}
 
         for col_idx, col in enumerate(df.columns):
             series = df.iloc[:, col_idx]
             strategy = self._determine_strategy(series)
             self.strategies[col] = strategy
 
-            if strategy != 'none':
+            if strategy != "none":
                 self.logger.debug(f"  {col}: {strategy}")
 
         return self
@@ -166,36 +193,44 @@ class SmartImputer:
         missing_pct = series.isna().sum() / len(series) * 100
 
         if missing_pct == 0:
-            return 'none'
+            return "none"
 
         if missing_pct > 80:
             # Too much missing - flag for review
-            return 'none'
+            return "none"
 
+        from .parsing import is_identifier
+
+        if is_identifier(series.name, series):
+            return "none"
         inferred_type = infer_column_type(series)
 
-        if inferred_type == 'numeric':
+        if inferred_type == "numeric":
             # For numeric, choose between mean and median based on skewness
-            non_null = pd.Series(pd.to_numeric(series.dropna(), errors='coerce')).dropna()
+            non_null = pd.Series(
+                pd.to_numeric(series.dropna(), errors="coerce")
+            ).dropna()
 
             if len(non_null) > 0:
-                skewness = abs(float(stats.skew(non_null.to_numpy(dtype=float), bias=False)))
+                skewness = abs(
+                    float(stats.skew(non_null.to_numpy(dtype=float), bias=False))
+                )
 
                 # If highly skewed, use median
                 if skewness > 1:
-                    return 'median'
+                    return "median"
                 else:
-                    return 'mean'
-            return 'median'
+                    return "mean"
+            return "median"
 
-        elif inferred_type in {'categorical', 'boolean'}:
-            return 'mode'
+        elif inferred_type in {"categorical", "boolean"}:
+            return "mode"
 
-        elif inferred_type == 'datetime':
-            return 'none'  # Don't impute dates by default
+        elif inferred_type == "datetime":
+            return "none"
 
         else:
-            return 'mode'  # Default for text
+            return "none"  # Free text is not safely inferable
 
     def transform(self, df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, int]]:
         """
@@ -214,12 +249,12 @@ class SmartImputer:
         self.imputed_rows = {}  # Reset tracking
 
         for col_idx, col in enumerate(df.columns):
-            strategy = self.strategies.get(col, 'none')
+            strategy = self.strategies.get(col, "none")
 
-            if strategy == 'none':
+            if strategy == "none":
                 continue
 
-            column_data = result.iloc[:, col_idx]
+            column_data = _series_at(result, col_idx)
 
             # Track which rows are missing BEFORE imputation
             missing_mask = column_data.isna()
@@ -232,31 +267,61 @@ class SmartImputer:
             imputed_row_indices = result.index[missing_mask].tolist()
 
             try:
-                if strategy == 'mean':
-                    numeric_values = pd.to_numeric(column_data, errors='coerce')
-                    numeric_series: pd.Series = pd.Series(numeric_values, index=column_data.index)
+                if strategy == "mean":
+                    numeric_values = pd.to_numeric(column_data, errors="coerce").astype(
+                        float
+                    )
+                    numeric_series: pd.Series = pd.Series(
+                        numeric_values, index=column_data.index
+                    )
                     fill_value = numeric_series.mean()
-                    result.iloc[:, col_idx] = numeric_series.fillna(fill_value)
+                    filled = numeric_series.fillna(fill_value)
+                    if pd.api.types.is_integer_dtype(column_data.dtype):
+                        filled = filled.round().astype("Int64")
+                    result = _replace_column_at(result, col_idx, filled)
 
-                elif strategy == 'median':
-                    numeric_values = pd.to_numeric(column_data, errors='coerce')
-                    numeric_series: pd.Series = pd.Series(numeric_values, index=column_data.index)
+                elif strategy == "median":
+                    numeric_values = pd.to_numeric(column_data, errors="coerce").astype(
+                        float
+                    )
+                    numeric_series: pd.Series = pd.Series(
+                        numeric_values, index=column_data.index
+                    )
                     fill_value = numeric_series.median()
-                    result.iloc[:, col_idx] = numeric_series.fillna(fill_value)
+                    filled = numeric_series.fillna(fill_value)
+                    if pd.api.types.is_integer_dtype(column_data.dtype):
+                        filled = filled.round().astype("Int64")
+                    result = _replace_column_at(result, col_idx, filled)
 
-                elif strategy == 'mode':
+                elif strategy == "mode":
                     mode_value = column_data.mode()
                     if len(mode_value) > 0:
-                        result.iloc[:, col_idx] = column_data.fillna(mode_value.iloc[0])
+                        result = _replace_column_at(
+                            result, col_idx, column_data.fillna(mode_value.iloc[0])
+                        )
 
-                updated_column = result.iloc[:, col_idx]
+                elif strategy == "ffill":
+                    result = _replace_column_at(
+                        result, col_idx, column_data.ffill().bfill()
+                    )
+
+                elif strategy == "bfill":
+                    result = _replace_column_at(
+                        result, col_idx, column_data.bfill().ffill()
+                    )
+
+                updated_column = _series_at(result, col_idx)
                 missing_after = int(updated_column.isna().sum())
                 imputed = int(missing_before - missing_after)
 
                 if imputed > 0:
                     imputed_counts[col] = imputed
-                    self.imputed_rows[col] = imputed_row_indices[:imputed]  # Only rows actually imputed
-                    self.logger.debug(f"  Imputed {imputed} values in '{col}' using {strategy}")
+                    self.imputed_rows[col] = imputed_row_indices[
+                        :imputed
+                    ]  # Only rows actually imputed
+                    self.logger.debug(
+                        f"  Imputed {imputed} values in '{col}' using {strategy}"
+                    )
 
             except Exception as e:
                 self.logger.warning(f"Could not impute '{col}': {e}")
@@ -270,6 +335,32 @@ class SmartImputer:
         """Fit and transform in one step."""
         self.fit(df)
         return self.transform(df)
+
+    def fit_missing(self, df: pd.DataFrame) -> "SmartImputer":
+        """
+        Determine strategies ONLY for columns that don't already have one.
+
+        Used when trained strategies were loaded from disk: pre-trained columns
+        keep their loaded strategy (true reuse), while new/unseen columns get an
+        adaptive strategy so cleaning still works on novel schemas.
+        """
+        new_cols = 0
+        for col_idx, col in enumerate(df.columns):
+            if col in self.strategies:
+                continue
+            series = df.iloc[:, col_idx]
+            self.strategies[col] = self._determine_strategy(series)
+            new_cols += 1
+        if new_cols:
+            self.logger.info(
+                f"[bold cyan]Smart Imputer:[/] Reusing {len(self.strategies) - new_cols} "
+                f"trained strategies; fitted {new_cols} new column(s)"
+            )
+        else:
+            self.logger.info(
+                f"[bold cyan]Smart Imputer:[/] Reusing {len(self.strategies)} trained strategies"
+            )
+        return self
 
 
 # ============================================================================
@@ -294,9 +385,7 @@ class OutlierDetector:
         self.outlier_masks: Dict[str, np.ndarray] = {}
 
     def detect_outliers(
-        self,
-        df: pd.DataFrame,
-        method: str = 'both'
+        self, df: pd.DataFrame, method: str = "both"
     ) -> Dict[str, List[int]]:
         """
         Detect outliers in numeric columns.
@@ -326,20 +415,20 @@ class OutlierDetector:
                 continue
 
             # IQR method
-            if method in ('iqr', 'both', 'all'):
+            if method in ("iqr", "both", "all"):
                 iqr_outliers = self._detect_iqr_outliers(series)
                 col_outliers.update(iqr_outliers)
 
             # Z-score method
-            if method in ('zscore', 'all'):
+            if method in ("zscore", "all"):
                 zscore_outliers = self._detect_zscore_outliers(series)
                 col_outliers.update(zscore_outliers)
 
             # Isolation Forest
-            if method in ('isolation_forest', 'both', 'all') and len(series) > 50:
+            if method in ("isolation_forest", "both", "all") and len(series) > 50:
                 if_outliers = self._detect_isolation_forest_outliers(series)
 
-                if method == 'both':
+                if method == "both":
                     # Intersection - only flag if both methods agree
                     col_outliers = col_outliers.intersection(set(if_outliers))
                 else:
@@ -366,7 +455,9 @@ class OutlierDetector:
         outlier_mask = (series < lower_bound) | (series > upper_bound)
         return series[outlier_mask].index.tolist()
 
-    def _detect_zscore_outliers(self, series: pd.Series, threshold: float = 3.0) -> List[int]:
+    def _detect_zscore_outliers(
+        self, series: pd.Series, threshold: float = 3.0
+    ) -> List[int]:
         """
         Detect outliers using Z-score method.
 
@@ -378,7 +469,7 @@ class OutlierDetector:
             List of outlier indices
         """
         try:
-            z_scores = np.abs(stats.zscore(series, nan_policy='omit'))
+            z_scores = np.abs(stats.zscore(series, nan_policy="omit"))
             outlier_mask = z_scores > threshold
             return series[outlier_mask].index.tolist()
         except Exception:
@@ -390,9 +481,7 @@ class OutlierDetector:
             X = series.values.reshape(-1, 1)
 
             iso_forest = IsolationForest(
-                contamination=self.contamination,
-                random_state=42,
-                n_jobs=-1
+                contamination=self.contamination, random_state=42, n_jobs=-1
             )
 
             predictions = iso_forest.fit_predict(X)
@@ -408,7 +497,7 @@ class OutlierDetector:
         self,
         df: pd.DataFrame,
         outliers: Dict[str, List[int]],
-        flag_column: str = '_outlier_flag'
+        flag_column: str = "_outlier_flag",
     ) -> pd.DataFrame:
         """
         Add outlier flags to DataFrame without removing data.
@@ -463,12 +552,16 @@ class ClassicalMLCleaner:
         self.imputed_counts: Dict[str, int] = {}
         self.outlier_indices: Dict[str, List[int]] = {}
 
+        # True once trained strategies have been loaded from disk, so process()
+        # reuses them (transform) instead of refitting on the dirty input.
+        self.models_loaded: bool = False
+
     def process(
         self,
         df: pd.DataFrame,
         score_columns: bool = True,
         impute_missing: bool = True,
-        detect_outliers: bool = True
+        detect_outliers: bool = True,
     ) -> pd.DataFrame:
         """
         Apply all classical ML processing to the DataFrame.
@@ -492,14 +585,22 @@ class ClassicalMLCleaner:
 
         # Impute missing values
         if impute_missing:
-            result, self.imputed_counts = self.smart_imputer.fit_transform(result)
+            if self.models_loaded and self.smart_imputer.strategies:
+                # True reuse: apply trained strategies, only fitting unseen columns.
+                self.smart_imputer.fit_missing(result)
+                result, self.imputed_counts = self.smart_imputer.transform(result)
+            else:
+                # Adaptive imputation: no trained model available for this schema.
+                result, self.imputed_counts = self.smart_imputer.fit_transform(result)
 
         # Detect outliers
         if detect_outliers:
             self.outlier_indices = self.outlier_detector.detect_outliers(result)
             # Flag but don't remove outliers
             if self.outlier_indices:
-                result = self.outlier_detector.flag_outliers(result, self.outlier_indices)
+                result = self.outlier_detector.flag_outliers(
+                    result, self.outlier_indices
+                )
 
         return result
 
@@ -510,8 +611,8 @@ class ClassicalMLCleaner:
     def save_models(self, filename: str = "classical_state.pkl"):
         """Save trained models to disk."""
         state = {
-            'strategies': self.smart_imputer.strategies,
-            'column_stats': self.smart_imputer.column_stats
+            "strategies": self.smart_imputer.strategies,
+            "column_stats": self.smart_imputer.column_stats,
         }
 
         model_path = self.model_dir / filename
@@ -520,12 +621,16 @@ class ClassicalMLCleaner:
 
     def load_models(self, filename: str = "classical_state.pkl") -> bool:
         """Load trained models from disk."""
+        self.models_loaded = False
+        self.smart_imputer.strategies = {}
+        self.smart_imputer.column_stats = {}
         model_path = self.model_dir / filename
 
         if model_path.exists():
             state = joblib.load(model_path)
-            self.smart_imputer.strategies = state.get('strategies', {})
-            self.smart_imputer.column_stats = state.get('column_stats', {})
+            self.smart_imputer.strategies = state.get("strategies", {})
+            self.smart_imputer.column_stats = state.get("column_stats", {})
+            self.models_loaded = bool(self.smart_imputer.strategies)
             self.logger.info("Loaded classical ML state")
             return True
 
@@ -536,7 +641,7 @@ def process_with_ml(
     df: pd.DataFrame,
     score_columns: bool = True,
     impute_missing: bool = True,
-    detect_outliers: bool = True
+    detect_outliers: bool = True,
 ) -> pd.DataFrame:
     """
     Convenience function to apply classical ML processing.

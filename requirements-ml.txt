@@ -1,0 +1,8 @@
+# Optional statistical processing / anomaly training
+-r requirements.txt
+scikit-learn>=1.3,<2
+joblib>=1.3,<2
+scipy>=1.11,<2
+pyod>=2,<4
+torch>=2,<3
+tqdm>=4.66,<5
