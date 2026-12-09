@@ -128,7 +128,7 @@ class HybridCleaner:
         self.apply_validation = self.config.get("apply_validation", True)
         self.generate_report = self.config.get("generate_report", True)
         self.generate_markdown_report = self.config.get(
-            "generate_markdown_report", self.config.get("generate_md_report", False)
+            "generate_markdown_report", False
         )
         self.report_formats = self.config.get("report_formats", None)
         self.remove_outlier_flag = self.config.get("remove_outlier_flag", True)
@@ -384,12 +384,9 @@ class HybridCleaner:
         if len(df) == 0:
             raise ValueError("Input has no data rows")
         df = df.copy().reset_index(drop=True)
-        schema_hash = schema_fingerprint(df)
+        df.columns = [str(name) for name in df.columns]
         if self._ml_cleaner is not None:
-            self._ml_cleaner.imputed_counts = {}
-            self._ml_cleaner.outlier_indices = {}
-            self._ml_cleaner.models_loaded = False
-            self._ml_cleaner.smart_imputer.imputed_rows = {}
+            self._ml_cleaner.reset()
 
         self.all_actions = []
         self.validation_result = None
@@ -420,12 +417,18 @@ class HybridCleaner:
             self.logger.info("")
             self.logger.info("[bold yellow]STAGE 3: CLASSICAL ML PROCESSING[/]")
 
-            # Load pre-trained models if matching schema available
-            self.ml_cleaner.load_models(f"classical_state_{schema_hash}.pkl")
+            # Reuse trained strategies when a model exists for this schema.
+            if self.ml_cleaner.load_models(f"classical_state_{schema_hash}.pkl"):
+                self.logger.info(
+                    f"  Using trained classical model for schema {schema_hash}"
+                )
+            else:
+                self.logger.info(
+                    f"  No trained classical model for schema {schema_hash}; estimating from this file"
+                )
 
             df = self.ml_cleaner.process(
                 df,
-                score_columns=True,
                 impute_missing=self.config.get("impute_missing", False),
                 detect_outliers=True,
             )
@@ -472,7 +475,9 @@ class HybridCleaner:
             if not dl_model_reused:
                 if not self.config.get("fit_dl_on_input", False):
                     raise ValueError(
-                        "No matching trained anomaly model. Train explicitly or set fit_dl_on_input=true"
+                        f"No matching trained anomaly model for schema {schema_hash} "
+                        f"(models/deep_learning/autoencoder_model_{schema_hash}.pkl). "
+                        "Train on clean data with the same columns, or set fit_dl_on_input=true"
                     )
                 self.dl_detector.fit(df)
 
@@ -615,23 +620,3 @@ class HybridCleaner:
             self.logger.info(f"  Report: {result.report_path}")
         if result.markdown_report_path:
             self.logger.info(f"  Markdown report: {result.markdown_report_path}")
-
-
-def clean_dataset(
-    input_path: str,
-    output_name: Optional[str] = None,
-    config: Optional[Dict[str, Any]] = None,
-) -> CleaningResult:
-    """
-    Convenience function to clean a dataset.
-
-    Args:
-        input_path: Path to input file
-        output_name: Base name for outputs
-        config: Configuration overrides
-
-    Returns:
-        CleaningResult
-    """
-    cleaner = HybridCleaner(config=config)
-    return cleaner.clean_file(input_path, output_name)

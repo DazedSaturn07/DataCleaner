@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .parsing import normalize_header, parse_date, parse_number
@@ -31,9 +32,11 @@ class ExportManager:
         reasons = [[] for _ in range(len(table))]
 
         def mark(mask, reason):
-            for pos in range(len(table)):
-                if bool(mask.iloc[pos]):
-                    reasons[pos].append(reason)
+            flags = (
+                pd.Series(mask, index=table.index).fillna(False).to_numpy(dtype=bool)
+            )
+            for pos in np.flatnonzero(flags):
+                reasons[pos].append(reason)
 
         for col in table.columns:
             series = table[col]
@@ -46,26 +49,18 @@ class ExportManager:
             ):
                 mark(series.isna(), f"{col}: unresolved_null")
             if target in {"numeric", "integer"}:
-                valid = series.map(
-                    lambda v: (
-                        parse_number(
-                            v,
-                            spec.get(
-                                "decimal_separator",
-                                self.config.get("decimal_separator", "."),
-                            ),
-                            spec.get(
-                                "thousands_separator",
-                                self.config.get("thousands_separator", ","),
-                            ),
-                        )
-                        is not None
-                    )
+                decimal = spec.get(
+                    "decimal_separator", self.config.get("decimal_separator", ".")
                 )
+                thousands = spec.get(
+                    "thousands_separator", self.config.get("thousands_separator", ",")
+                )
+                numbers = series.map(lambda v: parse_number(v, decimal, thousands))
+                valid = numbers.notna()
                 if target == "integer":
-                    valid &= series.map(
-                        lambda v: (
-                            (n := parse_number(v)) is not None and float(n).is_integer()
+                    valid &= numbers.map(
+                        lambda n: (
+                            n is not None and not pd.isna(n) and float(n).is_integer()
                         )
                     )
                 mark(series.notna() & ~valid, f"{col}: invalid_numeric")

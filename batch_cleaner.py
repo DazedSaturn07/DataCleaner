@@ -135,7 +135,9 @@ def clean_single_file(
         if config.get("stats_only"):
             from src.profiler import DataProfiler
 
-            df, diagnostics = load_dataset_with_diagnostics(file_path, silent=True)
+            df, diagnostics = load_dataset_with_diagnostics(
+                file_path, silent=True, **config.get("load", {})
+            )
             profile = DataProfiler().profile(df, file_path.name)
             return {
                 "file": str(file_path),
@@ -190,7 +192,9 @@ def clean_single_file(
             "report_markdown": str(result.markdown_report_path)
             if result.markdown_report_path
             else None,
-            "powerbi_manifest": str(result.powerbi_manifest_path),
+            "powerbi_manifest": str(result.powerbi_manifest_path)
+            if result.powerbi_manifest_path
+            else None,
             "accepted_rows": result.accepted_rows,
             "review_rows": result.review_rows,
             "error": result.error_message,
@@ -300,6 +304,10 @@ Examples:
         parser.error(str(exc))
 
     console.print(f"   Workers: {num_workers}\n")
+    if args.dl and num_workers > 1:
+        parser.error(
+            "Deep learning batches require --workers 1 to avoid GPU memory contention"
+        )
 
     # Build configuration
     try:
@@ -311,11 +319,6 @@ Examples:
     output_dir = args.output_dir or str(Path(__file__).parent / "reports")
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
-    # Run parallel processing
-    if args.dl and num_workers > 1:
-        parser.error(
-            "Deep learning batches require --workers 1 to avoid GPU memory contention"
-        )
     results = []
     start_time = datetime.now()
 
@@ -403,8 +406,8 @@ Examples:
         Path(output_dir)
         / f"batch_summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     )
-    with open(summary_file, "w") as f:
-        json.dump(summary, f, indent=2)
+    with open(summary_file, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, ensure_ascii=False, default=str)
 
     console.print(f"[dim]Summary saved to: {summary_file}[/]")
 

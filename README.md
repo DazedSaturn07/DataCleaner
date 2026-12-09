@@ -138,14 +138,21 @@ Install these only if you need the optional features:
 
 `--dl` uses a matching trained anomaly model. It does not train on the incoming dirty dataset by default. Missing/incompatible models or inference failures stop that explicitly requested model workflow. Models are local artifacts; load only artifacts you trust.
 
-When you choose to validate training later, start with a small representative clean reference set:
+Training reads clean reference tables from `data/training/` (recursively), applies the same default rules as the cleaner, and groups tables by schema. For each schema it saves:
+
+- `models/classical/classical_state_<schema>.pkl`: imputation strategy and reference fill value per column (used by `--impute`).
+- `models/deep_learning/autoencoder_model_<schema>.pkl`: an autoencoder whose reconstruction error flags unusual rows for review (used by `--dl`).
+- `models/training_manifest.json`: the trained schemas, their columns, row counts and source files.
+
+A schema is the set of normalized column names after cleaning; dtypes are not part of it, so a dirty file with invalid tokens still matches the model trained on its clean counterpart. Start with a small run, then scale up:
 
 ```powershell
-.venv\Scripts\python.exe train_models.py --training-dir data\training --max-files 5 --max-rows 10000 --max-rows-per-schema 20000
-.venv\Scripts\python.exe run_cleaner.py orders.csv --dl
+.venv\Scripts\python.exe train_models.py --max-files 5 --max-rows 10000 --max-rows-per-schema 20000 --epochs 20
+.venv\Scripts\python.exe train_models.py                     # all files, 100,000 rows per schema, 100 epochs
+.venv\Scripts\python.exe run_cleaner.py orders.csv --dl --impute
 ```
 
-Model matching uses the cleaned column order and dtypes. Older artifacts that used a different schema key require retraining. Model training/anomaly accuracy and GPU execution were not run during this cleanup. Evaluate model flags on reviewed data before relying on them.
+`--max-rows-per-schema 0` removes the cap (all rows are held in memory). Files whose schema is already full are skipped without loading their rows. `--synthetic` also writes one dirty sample per schema to `data/synthetic_dirty/` for testing the cleaner. Models from earlier versions use another schema key and file format; delete them and retrain. Evaluate model flags on reviewed data before relying on them.
 
 ## Development and current verification
 
@@ -158,7 +165,7 @@ ruff format --check .
 
 The default test suite excludes optional model/training files. To deliberately run those later, install ML requirements and use `python -m pytest --run-model-tests`.
 
-During the 2026-10-14 cleanup, 118 deterministic checks passed, with two optional model checks skipped; static checks were run; no model training or inference was run. The GUI launch and desktop layout were inspected. Remaining validation: a real GUI cleaning session with representative files, drag-and-drop/folder/stop interactions on your desktop, large-file memory/performance benchmarks, optional model tests and accuracy, and a reconciled Power BI import. This is an in-memory cleaner: chunked CSV loading still assembles the complete table, and Feather/JSON may load the entire file. No universal file-size or timing guarantee is claimed.
+This is an in-memory cleaner: chunked CSV loading still assembles the complete table, and Feather/JSON may load the entire file. No universal file-size or timing guarantee is claimed.
 
 ## Repository layout
 

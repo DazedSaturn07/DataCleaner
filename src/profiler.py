@@ -9,6 +9,7 @@ import pandas as pd
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from .parsing import is_identifier
 from .utils import get_logger, get_column_profile, validate_dataframe
 from .type_classifier import classify_majority_type
 
@@ -213,14 +214,8 @@ class DataProfiler:
         has_percentage = False
         has_mixed_types = False
 
-        name_lower = stats["name"].lower()
-        if (
-            any(
-                x in name_lower
-                for x in ["id", "uuid", "guid", "pk", "key", "code", "sku"]
-            )
-            and stats["unique_pct"] > 90
-        ):
+        name_lower = str(stats["name"]).lower()
+        if is_identifier(name_lower) and stats["unique_pct"] > 90:
             is_id_like = True
 
         if any(
@@ -549,74 +544,3 @@ class DataProfiler:
 
         if profile.issues_summary:
             self.logger.warning(f"  Issues found: {len(profile.issues_summary)}")
-
-    def get_cleaning_recommendations(
-        self, profile: DatasetProfile
-    ) -> Dict[str, List[str]]:
-        """
-        Generate cleaning recommendations based on profile.
-
-        Args:
-            profile: Dataset profile
-
-        Returns:
-            Dictionary of recommended actions by category
-        """
-        recommendations = {
-            "formatting": [],
-            "imputation": [],
-            "removal": [],
-            "review": [],
-        }
-
-        for col_profile in profile.column_profiles:
-            col_name = col_profile.name
-
-            for issue in col_profile.issues:
-                if "whitespace" in issue.lower():
-                    recommendations["formatting"].append(
-                        f"Strip whitespace from '{col_name}'"
-                    )
-
-                if "missing" in issue.lower():
-                    if col_profile.missing_pct > 80:
-                        recommendations["review"].append(
-                            f"Review column '{col_name}' - {col_profile.missing_pct}% missing"
-                        )
-                    else:
-                        recommendations["imputation"].append(
-                            f"Impute missing values in '{col_name}' ({col_profile.missing_pct}%)"
-                        )
-
-                if "constant" in issue.lower():
-                    recommendations["review"].append(
-                        f"Column '{col_name}' has only one value - consider removal"
-                    )
-
-                if "empty strings" in issue.lower():
-                    recommendations["formatting"].append(
-                        f"Replace empty strings with null in '{col_name}'"
-                    )
-
-        # Duplicate rows
-        if profile.duplicate_rows > 0:
-            recommendations["removal"].append(
-                f"Remove {profile.duplicate_rows} duplicate rows"
-            )
-
-        return recommendations
-
-
-def profile_dataset(df: pd.DataFrame, filename: str = "dataset") -> DatasetProfile:
-    """
-    Convenience function to profile a dataset.
-
-    Args:
-        df: DataFrame to profile
-        filename: Source filename
-
-    Returns:
-        DatasetProfile object
-    """
-    profiler = DataProfiler()
-    return profiler.profile(df, filename)

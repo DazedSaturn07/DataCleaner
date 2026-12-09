@@ -1,95 +1,106 @@
 """Bounded semantic profiling; classification is advice, not permission to overwrite."""
 
 import re
+
 import pandas as pd
-from .parsing import is_identifier, parse_number, parse_date, looks_like_date
+
+from .parsing import (
+    CONTACT_NAME_HINTS,
+    DATE_NAME_HINTS,
+    is_identifier,
+    looks_like_date,
+    name_has_hint,
+    parse_date,
+    parse_number,
+)
+
+BOOLEAN_TOKENS = {
+    "true",
+    "false",
+    "yes",
+    "no",
+    "y",
+    "n",
+    "on",
+    "off",
+    "enabled",
+    "disabled",
+}
+EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+PHONE_PATTERN = re.compile(r"\+?[\d\s().-]{7,25}")
+TIME_PATTERN = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?")
+FREE_TEXT_HINTS = ("note", "comment", "description", "address")
+# A column name only declares a type when this share of values supports it.
+NAME_HINT_EVIDENCE = 0.3
+
+
+def _classify_value(value, contact_column):
+    text = str(value).strip()
+    if pd.api.types.is_bool(value) or text.lower() in BOOLEAN_TOKENS:
+        return "boolean"
+    if "@" in text and EMAIL_PATTERN.fullmatch(text):
+        return "email"
+    if contact_column:
+        return "phone" if PHONE_PATTERN.fullmatch(text) else "text"
+    if TIME_PATTERN.fullmatch(text):
+        return "time"
+    if looks_like_date(text):
+        return "date" if parse_date(value) is not None else "text"
+    if parse_number(value) is not None:
+        return "numeric"
+    return "text"
 
 
 def classify_majority_type(series, threshold=0.7):
-    non_null = series.dropna()
-    sample = non_null.head(1000)
+    sample = series.dropna().head(1000)
     name = str(series.name or "").lower()
-    counts = {
-        key: 0
-        for key in (
-            "numeric",
-            "date",
-            "time",
-            "email",
-            "phone",
-            "boolean",
-            "id",
-            "text",
-        )
-    }
-    if is_identifier(name, series) and not any(
-        t in name for t in ("phone", "mobile", "fax")
-    ):
-        counts["id"] = len(sample)
+    total = len(sample)
+    contact_column = name_has_hint(name, CONTACT_NAME_HINTS)
+    counts = dict.fromkeys(
+        ("numeric", "date", "time", "email", "phone", "boolean", "id", "text"), 0
+    )
+    if is_identifier(name, series) and not contact_column:
+        counts["id"] = total
     else:
-        boolean_values = {
-            "true",
-            "false",
-            "yes",
-            "no",
-            "y",
-            "n",
-            "on",
-            "off",
-            "enabled",
-            "disabled",
-        }
         for value in sample:
-            text = str(value).strip()
-            if pd.api.types.is_bool(value) or text.lower() in boolean_values:
-                target = "boolean"
-            elif "@" in text and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", text):
-                target = "email"
-            elif any(t in name for t in ("phone", "mobile", "fax")):
-                target = (
-                    "phone" if re.fullmatch(r"\+?[\d\s().-]{7,25}", text) else "text"
-                )
-            elif re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?", text):
-                target = "time"
-            elif looks_like_date(text):
-                target = "date" if parse_date(value) is not None else "text"
-            elif parse_number(value) is not None:
-                target = "numeric"
-            else:
-                target = "text"
-            counts[target] += 1
-    total_sample = len(sample)
-    target = max(counts, key=counts.get) if total_sample else "unknown"
-    confidence = counts.get(target, 0) / total_sample if total_sample else 0.0
-    # A date/contact name still declares review intent when some tokens are invalid.
+            counts[_classify_value(value, contact_column)] += 1
+
+    target = max(counts, key=counts.get) if total else "unknown"
+    confidence = counts.get(target, 0) / total if total else 0.0
+
+    def supported(kind):
+        return total and counts[kind] / total >= NAME_HINT_EVIDENCE
+
+    # A date/contact name declares review intent when enough values support it,
+    # so the remaining invalid tokens are routed to review.
     if (
-        any(t in name for t in ("date", "timestamp", "released"))
-        and not pd.api.types.is_numeric_dtype(series)
+        name_has_hint(name, DATE_NAME_HINTS)
         and not name.endswith("_time")
+        and not pd.api.types.is_numeric_dtype(series)
+        and (pd.api.types.is_datetime64_any_dtype(series) or supported("date"))
     ):
         target = "date"
-    elif "email" in name:
+    elif "email" in name and supported("email"):
         target = "email"
-    elif any(t in name for t in ("phone", "mobile", "fax")):
+    elif contact_column and supported("phone"):
         target = "phone"
-    elif confidence < threshold:
+    elif target != "unknown" and confidence < threshold:
         target = "text"
+
     if target == "text":
-        unique_ratio = (
-            sample.astype(str).nunique() / total_sample if total_sample else 0
-        )
+        unique_ratio = sample.astype(str).nunique() / total if total else 0
         target = (
             "free_text"
-            if unique_ratio >= 0.8
-            or any(t in name for t in ("note", "comment", "description", "address"))
+            if unique_ratio >= 0.8 or name_has_hint(name, FREE_TEXT_HINTS)
             else "category"
         )
+    valid = counts.get(target, counts["text"])
     return {
         "target_type": target,
         "confidence": confidence,
-        "valid_count": counts.get(target, counts.get("text", 0)),
-        "invalid_count": total_sample - counts.get(target, counts.get("text", 0)),
+        "valid_count": valid,
+        "invalid_count": total - valid,
         "null_count": int(series.isna().sum()),
         "convertible_count": 0,
-        "unconvertible_count": total_sample - counts.get(target, counts.get("text", 0)),
+        "unconvertible_count": total - valid,
     }

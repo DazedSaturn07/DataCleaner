@@ -3,7 +3,6 @@ import pandas as pd
 from pathlib import Path
 
 from src import cleaner as cleaner_module
-from src.deep_learning import PatternLearner
 
 
 class DummyDeepAnomalyDetector:
@@ -55,14 +54,3 @@ def test_hybrid_cleaner_records_deep_learning_anomaly_actions(monkeypatch):
         a for a in cleaner.all_actions if a.action_type == "anomaly_detection"
     )
     assert anomaly_action.rows_affected == 1
-
-
-def test_pattern_learner_detects_numeric_range_violations():
-    learner = PatternLearner()
-    clean_df = pd.DataFrame({"amount": [10, 11, 12, 13, 14]})
-    dirty_df = pd.DataFrame({"amount": [10, 1000, 12]})
-
-    learner.learn_patterns(clean_df)
-    violations = learner.detect_pattern_violations(dirty_df)
-
-    assert violations["amount"] == [1]

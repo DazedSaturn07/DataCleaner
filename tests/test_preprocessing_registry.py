@@ -1,47 +1,25 @@
-from src.preprocessing_registry import (
-    OperationRegistry,
-    OperationRiskLevel,
-    OperationCategory,
-)
+import pandas as pd
 
-
-def test_registry_singleton():
-    """Test that the registry is a singleton."""
-    r1 = OperationRegistry()
-    r2 = OperationRegistry()
-    assert r1 is r2
-
-
-def test_registry_initialization():
-    """Test that the registry is pre-populated with operations."""
-    registry = OperationRegistry()
-    operations = registry.get_all_operations()
-    assert len(operations) > 0
-    assert "trim_whitespace" in registry._operations
+from src.preprocessing_registry import REGISTRY, get_operation_by_id
+from src.rule_engine import RuleEngine
 
 
 def test_get_operation_by_id():
-    """Test fetching a specific operation."""
-    registry = OperationRegistry()
-    op = registry.get_operation("trim_whitespace")
+    op = get_operation_by_id("trim_whitespace")
     assert op is not None
-    assert op.id == "trim_whitespace"
-    assert op.category == OperationCategory.TEXT_NORMALIZATION
+    assert op.category == "text_cleaning"
+    assert op.risk_level in {"low", "medium", "high", "critical"}
+    assert get_operation_by_id("does_not_exist") is None
 
 
-def test_get_operations_by_category():
-    """Test filtering operations by category."""
-    registry = OperationRegistry()
-    ops = registry.get_operations_by_category(OperationCategory.TEXT_NORMALIZATION)
-    assert len(ops) > 0
-    for op in ops:
-        assert op.category == OperationCategory.TEXT_NORMALIZATION
+def test_rule_engine_maps_legacy_names_to_registered_operations():
+    for op_id in RuleEngine._REGISTRY_MAP.values():
+        assert op_id in REGISTRY, op_id
 
 
-def test_get_operations_by_risk():
-    """Test filtering operations by risk level."""
-    registry = OperationRegistry()
-    ops = registry.get_operations_by_risk(OperationRiskLevel.LOW)
-    assert len(ops) > 0
-    for op in ops:
-        assert op.risk_level == OperationRiskLevel.LOW
+def test_audited_actions_carry_registry_metadata():
+    df = pd.DataFrame({"Name ": ["  Alice", "Bob"], "email": ["A@B.COM", "x"]})
+    actions = RuleEngine().clean(df).actions
+    trim = next(a for a in actions if a.operation_id == "trim_whitespace")
+    assert trim.operation_name == "Trim Whitespace"
+    assert trim.category == "text_cleaning"

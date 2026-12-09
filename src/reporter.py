@@ -1058,9 +1058,9 @@ class ReportGenerator:
                     return {k: clean_json_types(v) for k, v in obj.items()}
                 elif isinstance(obj, list):
                     return [clean_json_types(x) for x in obj]
-                elif isinstance(obj, (np.int64, np.int32, np.int16, np.int8)):
+                elif isinstance(obj, np.integer):
                     return int(obj)
-                elif isinstance(obj, (np.float64, np.float32, np.float16)):
+                elif isinstance(obj, np.floating):
                     # Handle NaN
                     if not np.isfinite(obj):
                         return None
@@ -1080,30 +1080,6 @@ class ReportGenerator:
             json.dump(
                 clean_json_types(data), f, indent=2, allow_nan=False, ensure_ascii=False
             )
-
-
-def generate_cleaning_report(
-    original_profile: DatasetProfile,
-    cleaned_profile: DatasetProfile,
-    actions: List[CleaningAction],
-    output_name: str = "cleaning_report",
-) -> Path:
-    """
-    Convenience function to generate a cleaning report.
-
-    Args:
-        original_profile: Original dataset profile
-        cleaned_profile: Cleaned dataset profile
-        actions: List of cleaning actions
-        output_name: Base name for output
-
-    Returns:
-        Path to the HTML report
-    """
-    generator = ReportGenerator()
-    return generator.generate_report(
-        original_profile, cleaned_profile, actions, output_name
-    )
 
 
 def generate_markdown_report_from_result(result: Any, output_path: Path) -> Path:

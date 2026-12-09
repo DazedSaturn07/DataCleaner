@@ -1,168 +1,142 @@
 #!/usr/bin/env python3
 """
-Hybrid Intelligent Dataset Cleaner - Explicit Optional Model Training
+Explicit, optional model training for CleanIq.
 
-Usage:
-    python train_models.py
-    python train_models.py --max-rows 1000000
-    python train_models.py --max-files 200 --max-rows-per-schema 100000
+Scans the training folder (recursively) for clean reference tables, applies the
+same deterministic rules as the cleaner, groups tables by schema and trains per
+schema:
+  - classical imputation strategies and reference fill values (models/classical)
+  - an autoencoder anomaly model (models/deep_learning)
 
-This script will:
-1. Recursively scan data/training/ and ALL subfolders for datasets
-2. Generate synthetic dirty versions with 10+ corruption patterns
-3. Train classical ML models (column importance, imputation strategies)
-4. Train deep learning models (high-capacity autoencoders for anomaly detection)
-5. Save all trained models to models/
+A summary of trained schemas is written to models/training_manifest.json.
 """
 
-import sys
 import argparse
+import logging
+import sys
 from pathlib import Path
 
-# Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent))
 
-from src.trainer import ModelTrainer
-from src.utils import setup_logging, console
+from src.trainer import DEFAULT_MAX_ROWS_PER_SCHEMA, ModelTrainer  # noqa: E402
+from src.utils import console, setup_logging  # noqa: E402
+
+
+def _non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be zero or a positive integer")
+    return value
 
 
 def parse_arguments():
-    """Parse command line arguments."""
     parser = argparse.ArgumentParser(
-        description="Train models for the Hybrid Intelligent Dataset Cleaner",
+        description="Train optional CleanIq models from clean reference data",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python train_models.py
-  python train_models.py --training-dir ./my_data
-  python train_models.py --no-synthetic
-  python train_models.py --max-rows 1000000
+  python train_models.py --max-files 5 --max-rows 10000 --max-rows-per-schema 20000
+  python train_models.py --training-dir D:\\clean_tables --epochs 50
+  python train_models.py --max-rows-per-schema 0      (no cap; needs enough RAM)
+  python train_models.py --synthetic                  (also write dirty test samples)
 
-Place your clean reference datasets in data/training/ before running.
-Subfolders are scanned recursively - no need to flatten your data.
-Provide representative clean reference files before training.
+Put only clean, representative tables in the training folder.
         """,
     )
-
     parser.add_argument(
         "--training-dir",
-        type=str,
+        type=Path,
         default=None,
-        help="Directory containing clean training data (default: data/training/)",
+        help="Folder with clean reference tables (default: data/training/)",
     )
-
     parser.add_argument(
-        "--no-synthetic",
-        action="store_true",
-        help="Skip synthetic dirty data generation",
+        "--models-dir",
+        type=Path,
+        default=None,
+        help="Where trained models are written (default: models/)",
     )
-
     parser.add_argument(
         "--max-rows",
-        type=int,
-        default=None,
-        help="Max rows per file to load (default: None for all rows). Set higher for more accuracy at cost of memory.",
+        type=_non_negative_int,
+        default=0,
+        help="Max rows loaded per file (default: 0 = all rows)",
     )
-
     parser.add_argument(
         "--max-rows-per-schema",
-        type=int,
-        default=None,
-        help="Maximum total rows to keep per schema during training (default: None for all rows).",
+        type=_non_negative_int,
+        default=DEFAULT_MAX_ROWS_PER_SCHEMA,
+        help=f"Max rows kept per schema (default: {DEFAULT_MAX_ROWS_PER_SCHEMA:,}; 0 = no cap)",
     )
-
     parser.add_argument(
         "--max-files",
-        type=int,
-        default=None,
-        help="Optional limit on number of training files to process.",
+        type=_non_negative_int,
+        default=0,
+        help="Process only the first N files (default: 0 = all)",
     )
-
     parser.add_argument(
-        "-v", "--verbose", action="store_true", help="Enable verbose logging"
+        "--epochs",
+        type=_non_negative_int,
+        default=100,
+        help="Autoencoder training epochs (default: 100)",
     )
-
+    parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Write a synthetic dirty sample per schema to data/synthetic_dirty/",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
     return parser.parse_args()
 
 
-def main():
-    """Main entry point for training."""
+def main() -> int:
     args = parse_arguments()
+    setup_logging(
+        log_level=logging.DEBUG if args.verbose else logging.INFO, log_name="trainer"
+    )
+    max_rows = args.max_rows or None
+    max_rows_per_schema = args.max_rows_per_schema or None
+    max_files = args.max_files or None
 
-    # Setup logging
-    import logging
-
-    log_level = logging.DEBUG if args.verbose else logging.INFO
-    setup_logging(log_level=log_level, log_name="trainer")
-
-    console.print("")
-    console.print(
-        "[bold magenta]╔══════════════════════════════════════════════════════════╗[/]"
-    )
-    console.print(
-        "[bold magenta]║   HYBRID INTELLIGENT DATASET CLEANER - MODEL TRAINING    ║[/]"
-    )
-    console.print(
-        "[bold magenta]╚══════════════════════════════════════════════════════════╝[/]"
-    )
-    console.print(
-        f"[dim]  Max rows per file: {'All' if args.max_rows is None else f'{args.max_rows:,}'}[/]"
-    )
-    console.print(
-        f"[dim]  Max rows per schema: {'All' if args.max_rows_per_schema is None else f'{args.max_rows_per_schema:,}'}[/]"
-    )
-    if args.max_files:
-        console.print(f"[dim]  Max files: {args.max_files:,}[/]")
-    console.print("[dim]  Recursive subfolder scanning: enabled[/]")
-    console.print("")
-
-    # Set training directory
-    training_dir = Path(args.training_dir) if args.training_dir else None
+    console.print("[bold magenta]CleanIq · optional model training[/]")
+    console.print(f"[dim]  Rows per file: {max_rows or 'all'}[/]")
+    console.print(f"[dim]  Rows per schema: {max_rows_per_schema or 'all'}[/]")
+    console.print(f"[dim]  Files: {max_files or 'all'} · epochs: {args.epochs}[/]")
 
     try:
-        # Create trainer and run
-        trainer = ModelTrainer(training_data_dir=training_dir)
-        results = trainer.train_all(
-            generate_synthetic=not args.no_synthetic,
-            max_rows_per_file=args.max_rows,
-            max_rows_per_schema=args.max_rows_per_schema,
-            max_files=args.max_files,
+        trainer = ModelTrainer(
+            training_data_dir=args.training_dir, models_dir=args.models_dir
         )
-
-        # Print results
-        console.print("")
-        if results["classical_ml_trained"] and results["deep_learning_trained"]:
-            console.print("[bold green]✓ Training completed successfully![/]")
-            console.print("")
-            console.print("[bold]Trained models saved to:[/]")
-            console.print("  • Classical ML: models/classical/")
-            console.print("  • Deep Learning: models/deep_learning/")
-            console.print(f"  • Total files processed: {results['datasets_processed']}")
-            console.print(
-                f"  • Total rows trained on: {results.get('total_rows_trained', 0):,}"
-            )
-            console.print(
-                f"  • Schema diversity: {results.get('schema_diversity', 0)} unique layouts"
-            )
-            console.print("")
-            console.print(
-                "[dim]You can now run: python run_cleaner.py <your_file.csv>[/]"
-            )
-            sys.exit(0)
-        else:
-            console.print("[yellow]⚠ Training completed with some issues[/]")
-            if results["errors"]:
-                for error in results["errors"]:
-                    console.print(f"  • {error}")
-            sys.exit(1)
-
+        results = trainer.train_all(
+            generate_synthetic=args.synthetic,
+            max_rows_per_file=max_rows,
+            max_rows_per_schema=max_rows_per_schema,
+            max_files=max_files,
+            epochs=max(1, args.epochs),
+        )
     except KeyboardInterrupt:
         console.print("\n[yellow]Training interrupted by user[/]")
-        sys.exit(130)
+        return 130
     except Exception as e:
-        console.print(f"[red]Error during training:[/] {e}")
-        sys.exit(1)
+        console.print(f"[red]Error during training:[/] {e}", markup=True)
+        return 1
+
+    console.print("")
+    trained_both = results["classical_ml_trained"] and results["deep_learning_trained"]
+    style = "green" if trained_both and not results["errors"] else "yellow"
+    console.print(
+        f"[bold {style}]Trained {len(results['schemas'])} schema(s) from "
+        f"{results['datasets_processed']} file(s), {results['total_rows_trained']:,} rows[/]"
+    )
+    if results.get("manifest_path"):
+        console.print(f"  Manifest: {results['manifest_path']}", markup=False)
+    for error in results["errors"][:20]:
+        console.print(f"  • {error}", markup=False)
+    if trained_both:
+        console.print(
+            "[dim]Use the models with: python run_cleaner.py <file> --dl (and --ml/--impute)[/]"
+        )
+    return 0 if trained_both else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

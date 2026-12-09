@@ -1,12 +1,49 @@
-"""Conservative parsers shared by cleaning and export validation."""
+"""Conservative parsers shared by cleaning, profiling, models and export validation."""
 
+import hashlib
+import json
+import math
 import re
 import unicodedata
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from numbers import Number
-import math
 
 import pandas as pd
+
+IDENTIFIER_TOKENS = {
+    "id",
+    "uuid",
+    "guid",
+    "key",
+    "code",
+    "sku",
+    "zip",
+    "postal",
+    "phone",
+    "mobile",
+    "fax",
+    "account",
+    "invoice",
+}
+CONTACT_NAME_HINTS = ("phone", "mobile", "fax")
+DATE_NAME_HINTS = ("date", "timestamp", "released")
+
+_MONTH = (
+    r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?"
+    r"|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b\.?"
+)
+_DATE_SHAPE = re.compile(
+    # 2024-01-31, 2024/1/31, 31-01-2024, 01/31/24 (no extra digits on either side)
+    r"(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.](?:\d{4}|\d{2}))(?!\d)"
+    # January 5, 2024 / Jan 5th 2024
+    rf"|{_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}}"
+    # 5 January 2024 / 15-Mar-2024
+    rf"|(?<!\d)\d{{1,2}}(?:st|nd|rd|th)?[\s-]+{_MONTH}[\s,-]+\d{{2,4}}(?!\d)",
+    re.IGNORECASE,
+)
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_NUMBER_TOKEN = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 def normalize_header(value):
@@ -34,26 +71,18 @@ def unique_headers(values):
     return result
 
 
+def name_has_hint(name, hints):
+    """True when a column label contains one of the given lower-case hints."""
+    lowered = str(name or "").lower()
+    return any(hint in lowered for hint in hints)
+
+
 def is_identifier(name, series=None):
     tokens = set(re.split(r"[^\w]+|_", str(name).lower()))
-    if tokens & {
-        "id",
-        "uuid",
-        "guid",
-        "key",
-        "code",
-        "sku",
-        "zip",
-        "postal",
-        "phone",
-        "mobile",
-        "fax",
-        "account",
-        "invoice",
-    }:
+    if tokens & IDENTIFIER_TOKENS:
         return True
     if series is not None:
-        return series.dropna().astype(str).str.match(r"^0\d+$").any()
+        return bool(series.dropna().astype(str).str.match(r"^0\d+$").any())
     return False
 
 
@@ -91,7 +120,7 @@ def parse_number(value, decimal_separator=".", thousands_separator=","):
             return None
         text = text.replace(thousands_separator, "")
     text = text.replace(decimal_separator, ".")
-    if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", text):
+    if not _NUMBER_TOKEN.fullmatch(text):
         return None
     try:
         number = Decimal(text)
@@ -110,15 +139,17 @@ def parse_number(value, decimal_separator=".", thousands_separator=","):
 
 
 def looks_like_date(value):
-    if isinstance(value, (pd.Timestamp,)):
+    if isinstance(value, (pd.Timestamp, datetime, date)):
         return True
-    text = str(value).strip()
-    return bool(
-        re.search(
-            r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|[A-Za-z]{3,}\s+\d{1,2}.*\d{4}|\d{1,2}\s+[A-Za-z]{3,}.*\d{4}",
-            text,
-        )
-    )
+    return bool(_DATE_SHAPE.search(str(value).strip()))
+
+
+def date_share(series, sample_size=1000):
+    """Share of non-null sampled values that have a date shape."""
+    sample = series.dropna().head(sample_size)
+    if sample.empty:
+        return 0.0
+    return float(sample.map(looks_like_date).mean())
 
 
 def parse_date(value, dayfirst=None, date_format=None):
@@ -127,8 +158,11 @@ def parse_date(value, dayfirst=None, date_format=None):
         return None
     if isinstance(value, pd.Timestamp):
         return value
+    if isinstance(value, (datetime, date)):
+        return pd.Timestamp(value)
     text = str(value).strip()
-    if not date_format:
+    iso = bool(_ISO_DATE.match(text))
+    if not date_format and not iso:
         if not looks_like_date(text):
             return None
         match = re.match(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})(?:\D|$)", text)
@@ -139,24 +173,22 @@ def parse_date(value, dayfirst=None, date_format=None):
             ):
                 return None
     try:
+        if iso:
+            return pd.to_datetime(text, format="ISO8601", errors="raise")
         return pd.to_datetime(
-            text,
-            format="mixed"
-            if re.match(r"^\d{4}-\d{2}-\d{2}", text)
-            else date_format or "mixed",
-            dayfirst=bool(dayfirst),
-            errors="raise",
+            text, format=date_format or "mixed", dayfirst=bool(dayfirst), errors="raise"
         )
     except (ValueError, TypeError, OverflowError):
         return None
 
 
 def schema_fingerprint(df):
-    """Order and dtypes matter to a trained model; use an unambiguous encoding."""
-    import hashlib
-    import json
+    """Identify a table layout by its normalized column names.
 
-    schema = [(str(name), str(dtype)) for name, dtype in zip(df.columns, df.dtypes)]
-    return hashlib.sha256(json.dumps(schema, ensure_ascii=False).encode()).hexdigest()[
-        :16
-    ]
+    Dtypes are deliberately excluded: a dirty file usually keeps a few invalid
+    tokens, so its cleaned dtypes differ from the clean training data that has
+    the same columns. Models select their features by name.
+    """
+    names = sorted({normalize_header(name) for name in df.columns})
+    payload = json.dumps(names, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]

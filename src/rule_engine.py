@@ -3,30 +3,56 @@ Rule Engine for the Hybrid Intelligent Dataset Cleaner.
 Provides deterministic, rule-based cleaning operations.
 """
 
+import csv
 import re
-import pandas as pd
-import numpy as np
-from typing import Dict, List, Any, Optional
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
 
-from .utils import get_logger, infer_column_type
-from .preprocessing_registry import get_operation_by_id
+import numpy as np
+import pandas as pd
+
 from .parsing import (
     is_identifier,
-    parse_number,
-    parse_date,
     normalize_header,
+    parse_date,
+    parse_number,
     unique_headers,
 )
-from .value_parsers import parse_english_number, parse_spoken_digits, repair_unicode
-from .type_classifier import classify_majority_type
+from .preprocessing_registry import get_operation_by_id
 from .profiler import DataProfiler
+from .type_classifier import classify_majority_type
+from .utils import get_logger, infer_column_type
+from .utils import replace_column_at as _replace_column_at
+from .utils import series_at as _series_at
+from .value_parsers import parse_english_number, parse_spoken_digits, repair_unicode
 
-
-def _series_at(df: pd.DataFrame, col_idx: int) -> pd.Series:
-    """Return the Series at a column position, even when labels are duplicated."""
-    return next(iter(df.take([col_idx], axis=1).items()))[1]
+NON_PRINTABLE = r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+CURRENCY_LEADING = r"^[\$€£¥₹₽₩฿]\s*"
+CURRENCY_TRAILING = r"\s*[\$€£¥₹₽₩฿]$"
+PERCENTAGE = re.compile(r"^([+-]?[\d,\.]+)\s*%$")
+EMAIL = r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
+PHONE = re.compile(r"\+?[\d\s().-]{7,25}")
+NUMBER_WORDS = re.compile(
+    r"\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
+    r"thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|lakh|"
+    r"crore|million|billion)\b",
+    re.IGNORECASE,
+)
+DEFAULT_NULL_MARKERS = ["", "null", "none", "nan", "n/a"]
+BOOLEAN_MAP = {
+    "true": True,
+    "false": False,
+    "yes": True,
+    "no": False,
+    "y": True,
+    "n": False,
+    "t": True,
+    "f": False,
+    "on": True,
+    "off": False,
+}
 
 
 def _is_text_like(series: pd.Series) -> bool:
@@ -38,41 +64,30 @@ def _is_text_like(series: pd.Series) -> bool:
 
 def _text_column_indices(df: pd.DataFrame) -> List[int]:
     """Column positions that should be treated as text-like."""
-    return [idx for idx in range(len(df.columns)) if _is_text_like(_series_at(df, idx))]
+    return [idx for idx in range(df.shape[1]) if _is_text_like(_series_at(df, idx))]
 
 
-def _normalize_text_dtypes_for_assignment(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Convert pandas string-backed columns to object columns before in-place fixes.
-    Pandas 3 rejects assigning booleans/numbers into string dtype columns.
-    """
-    if len(df.columns) == 0:
-        return df.copy()
-
-    columns = []
-    for col_idx in range(len(df.columns)):
-        series = _series_at(df, col_idx).copy()
-        if pd.api.types.is_string_dtype(series.dtype):
-            series = series.astype(object)
-        columns.append(series)
-
-    normalized = pd.concat(columns, axis=1)
-    normalized.columns = df.columns
-    return normalized
-
-
-def _replace_column_at(
-    df: pd.DataFrame, col_idx: int, values: pd.Series
-) -> pd.DataFrame:
-    """Return a copy of df with one positional column replaced, allowing dtype changes."""
-    replacement = pd.Series(values, index=df.index, name=df.columns[col_idx])
-    columns = []
-    for idx in range(len(df.columns)):
-        columns.append(replacement if idx == col_idx else _series_at(df, idx).copy())
-
-    result = pd.concat(columns, axis=1)
-    result.columns = df.columns
+def _as_object_text(df: pd.DataFrame) -> pd.DataFrame:
+    """Copy df with string/categorical columns as object, so any value can be stored."""
+    result = df.copy()
+    for idx in range(result.shape[1]):
+        dtype = result.iloc[:, idx].dtype
+        if isinstance(dtype, (pd.StringDtype, pd.CategoricalDtype)):
+            result.isetitem(idx, result.iloc[:, idx].astype(object))
     return result
+
+
+def _is_str(value: Any) -> bool:
+    return isinstance(value, str)
+
+
+def _identifier_text(value: Any) -> Optional[str]:
+    """Identifiers stay text; integral floats lose the spurious '.0'."""
+    if pd.isna(value):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
 
 
 # ============================================================================
@@ -121,10 +136,10 @@ class CleaningAction:
         if not self.timestamp:
             self.timestamp = datetime.now().isoformat()
 
-        valid_severities = {"low", "medium", "high", "critical"}
-        if self.severity not in valid_severities:
+        if self.severity not in {"low", "medium", "high", "critical"}:
             self.severity = "low"
         self.confidence = float(max(0.0, min(1.0, self.confidence)))
+        self.rows_affected = int(self.rows_affected)
 
         if self.old_value is None and self.before_sample is not None:
             self.old_value = self.before_sample
@@ -156,20 +171,16 @@ class RuleEngine:
     """
     Deterministic rule-based cleaning engine.
     Applies safe, predictable transformations to data.
+
+    Value-level fixes are audited once per column (count plus one sample), so
+    the audit log stays small on large files.
     """
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):
-        """
-        Initialize the rule engine.
-
-        Args:
-            config: Optional configuration overrides
-        """
         self.logger = get_logger()
         self.config = config or {}
         self.actions: List[CleaningAction] = []
 
-        # Default configuration
         self.strip_whitespace = self.config.get("strip_whitespace", True)
         self.remove_duplicates = self.config.get("remove_duplicates", False)
         self.normalize_case = self.config.get("normalize_case", False)
@@ -182,7 +193,6 @@ class RuleEngine:
     def clean(self, df: pd.DataFrame, profile=None) -> RuleEngineResult:
         """
         Apply all rule-based cleaning operations.
-        Includes operations from Power BI, Excel, and Tableau.
 
         Args:
             df: DataFrame to clean
@@ -194,120 +204,64 @@ class RuleEngine:
         self.logger.info("[bold cyan]Rule Engine:[/] Starting rule-based cleaning")
         self.actions = []
 
-        # Use profile if provided, or create a temporary one for detection
         if profile is None:
-            temp_profiler = DataProfiler()
-            profile = temp_profiler.profile(df, "internal_temp")
+            profile = DataProfiler().profile(df, "internal_temp")
 
         rows_before = len(df)
         cols_before = len(df.columns)
+        cleaned = _as_object_text(df)
 
-        # Create a copy to avoid modifying original, and make text columns
-        # writable across pandas object/string dtype versions.
-        cleaned = _normalize_text_dtypes_for_assignment(df)
-
-        # ============================================================
-        # PHASE 1: STRUCTURAL CLEANING
-        # ============================================================
-        # Split delimiter-packed columns (Excel 'Text to Columns' equivalent)
+        # PHASE 1: structure
         cleaned = self._split_delimiter_packed_columns(cleaned, profile)
-
         if self.remove_empty_rows:
             cleaned = self._remove_empty_rows(cleaned)
-
         if self.remove_empty_cols:
             cleaned = self._remove_empty_columns(cleaned)
 
-        # ============================================================
-        # PHASE 2: TEXT CLEANING (Excel/Power BI operations)
-        # ============================================================
+        # PHASE 2: text cleaning
         if self.strip_whitespace:
             cleaned = self._strip_whitespace(cleaned)
-
-        # Clean non-printable characters (Excel CLEAN function)
         if self.config.get("clean_non_printable", True):
             cleaned = self._clean_non_printable(cleaned)
-
-        # Remove extra spaces (multiple spaces to single)
         if self.config.get("normalize_spaces", True):
             cleaned = self._normalize_spaces(cleaned)
-
         if self.fix_empty_strings:
             cleaned = self._fix_empty_strings(cleaned)
-
-        # Repair Unicode (crash protection)
         if self.config.get("repair_unicode", True):
             cleaned = self._repair_unicode(cleaned)
-
-        # Standardize null representations (NA, N/A, NULL, None, -, etc.)
         if self.config.get("standardize_nulls", True):
             cleaned = self._standardize_nulls(cleaned)
 
-        # Re-run structural emptiness after null markers like "N/A" and ",,,,"
-        # have been converted to real nulls.
+        # Null markers such as "N/A" may have emptied more rows/columns.
         if self.remove_empty_rows and len(cleaned.columns) > 1:
             cleaned = self._remove_empty_rows(cleaned)
-
         if self.remove_empty_cols:
             cleaned = self._remove_empty_columns(cleaned)
 
-        # ============================================================
-        # PHASE 2.5: MAJORITY TYPE CLASSIFICATION & TARGETED FIXES
-        # ============================================================
+        # PHASE 3: value standardization (explicit options first)
         if self.config.get("convert_word_numbers", False):
             cleaned = self._apply_majority_type_fixes(cleaned)
-
-        # ============================================================
-        # PHASE 3: VALUE STANDARDIZATION (Tableau Prep/Power BI)
-        # ============================================================
-        # Standardize case for categorical columns
         if self.normalize_case:
             cleaned = self._standardize_case(cleaned)
-
-        # Standardize common country/category export noise.
         if self.config.get("category_aliases"):
-            cleaned = self._standardize_common_categories(cleaned)
-
-        # Clean currency and number formatting
+            cleaned = self._apply_category_aliases(cleaned)
         if self.config.get("strip_currency_symbols", False):
             cleaned = self._clean_currency_symbols(cleaned)
-
-        # Clean percentage values
         cleaned = self._clean_percentages(cleaned)
-
-        # Repair dirty numeric exports such as "$ 4o8,35,783",
-        # "2.278.845", "178c", and "8..8".
-        # Numeric conversion uses whole-token parsers in _coerce_types.
-
-        # Validate and format emails
         cleaned = self._validate_emails(cleaned)
-
-        # Validate and format phones
         cleaned = self._validate_phones(cleaned)
 
-        # ============================================================
-        # PHASE 4: DUPLICATE REMOVAL
-        # ============================================================
+        # PHASE 4: duplicates (explicit decision)
         if self.remove_duplicates:
             cleaned = self._remove_duplicates(cleaned)
 
-        # Standardize booleans (yes/no/y/n/true/false → True/False)
-        # Boolean conversion uses whole-column checks in _coerce_types.
-
-        # ============================================================
-        # PHASE 5: DATE AND TYPE STANDARDIZATION
-        # ============================================================
+        # PHASE 5: dates and types
         if self.standardize_dates:
             cleaned = self._standardize_dates(cleaned)
-
-        # Always apply type coercion
         if self.config.get("coerce_types", True):
             cleaned = self._coerce_types(cleaned)
 
-        # ============================================================
-        # PHASE 6: COLUMN CLEANUP
-        # ============================================================
-        # Clean column names
+        # PHASE 6: headers
         cleaned = self._clean_column_names(cleaned)
 
         result = RuleEngineResult(
@@ -318,15 +272,13 @@ class RuleEngine:
             columns_before=cols_before,
             columns_after=len(cleaned.columns),
         )
-
         self.logger.info(f"  Applied {len(self.actions)} cleaning rules")
         self.logger.info(f"  Rows: {rows_before:,} -> {result.rows_after:,}")
         self.logger.info(f"  Columns: {cols_before} -> {result.columns_after}")
-
         return result
 
     # ------------------------------------------------------------------
-    # Internal registry map: legacy action_type -> operation registry id
+    # Audit log
     # ------------------------------------------------------------------
     _REGISTRY_MAP: Dict[str, str] = {
         "remove_rows": "remove_blank_rows",
@@ -341,12 +293,9 @@ class RuleEngine:
         "clean_percentages": "normalize_percentages",
         "remove_duplicates": "exact_duplicate_rows",
         "standardize_dates": "standardize_date_format",
-        "coerce_types": "convert_data_types",
         "clean_column_names": "normalize_headers",
         "validate_email": "validate_email",
         "validate_phone": "validate_phone",
-        "standardize_booleans": "standardize_boolean_values",
-        "parse_dates": "parse_dates",
     }
 
     def _record_action(
@@ -364,51 +313,78 @@ class RuleEngine:
         """Record a cleaning action producing a full audit-log entry."""
         op_id = self._REGISTRY_MAP.get(action_type, action_type)
         op = get_operation_by_id(op_id)
-
-        op_name = op.name if op else action_type.replace("_", " ").title()
-        category = op.category if op else "other"
         severity = op.risk_level if op else "low"
-        is_reversible = op.reversible if op else False
-
-        # Build explanation from template or fall back to description
-        reason = description
-        if op and "{" in op.explanation_template:
-            try:
-                reason = op.explanation_template.format(
-                    old_val=str(old_value)[:30] if old_value is not None else "...",
-                    new_val=str(new_value)[:30] if new_value is not None else "...",
-                    column=str(column),
-                    strategy="auto",
-                    part="",
-                    new_type="",
-                    score="",
-                    keys="",
-                    pct="",
-                    reason="",
-                )
-            except (KeyError, IndexError):
-                reason = description
-
         action = CleaningAction(
             operation_id=op_id,
-            operation_name=op_name,
-            category=category,
+            operation_name=op.name if op else action_type.replace("_", " ").title(),
+            category=op.category if op else "other",
             column=column,
             row_index=row_index,
             old_value=old_value,
             new_value=new_value,
-            reason=reason,
+            reason=description,
             confidence=confidence,
             severity=severity,
             was_applied=was_applied,
-            is_reversible=is_reversible,
+            is_reversible=op.reversible if op else False,
             timestamp=datetime.now().isoformat(),
             rows_affected=rows_affected,
             description=description,
         )
         self.actions.append(action)
-        self.logger.debug(f"  [{severity.upper()}] {op_name}: {description}")
+        self.logger.debug(
+            f"  [{severity.upper()}] {action.operation_name}: {description}"
+        )
 
+    def _fix_text_column(
+        self,
+        df: pd.DataFrame,
+        col_idx: int,
+        transform: Callable[[pd.Series], pd.Series],
+        action_type: str,
+        description: str,
+        confidence: float = 1.0,
+    ) -> pd.DataFrame:
+        """Apply a vectorized string transform to the str cells of one column.
+
+        ``description`` may use ``{count}`` and ``{column}``. One audit record
+        is written with the changed count and the first changed value.
+        """
+        series = _series_at(df, col_idx)
+        is_text = series.map(_is_str).to_numpy(dtype=bool)
+        if not is_text.any():
+            return df
+        original = series[is_text]
+        fixed = transform(original)
+        changed = (fixed != original).to_numpy(dtype=bool)
+        count = int(changed.sum())
+        if count == 0:
+            return df
+        values = series.to_numpy(dtype=object, copy=True)
+        values[np.flatnonzero(is_text)] = fixed.to_numpy(dtype=object)
+        first = int(np.flatnonzero(changed)[0])
+        col = df.columns[col_idx]
+        self._record_action(
+            action_type,
+            col,
+            description.format(count=count, column=col),
+            rows_affected=count,
+            old_value=repr(original.iloc[first]),
+            new_value=repr(fixed.iloc[first]),
+            confidence=confidence,
+        )
+        return _replace_column_at(df, col_idx, values)
+
+    def _fix_text_columns(self, df, transform, action_type, description, **kwargs):
+        for col_idx in _text_column_indices(df):
+            df = self._fix_text_column(
+                df, col_idx, transform, action_type, description, **kwargs
+            )
+        return df
+
+    # ------------------------------------------------------------------
+    # Structure
+    # ------------------------------------------------------------------
     def _looks_like_header(self, tokens: List[Any]) -> float:
         """
         Score 0..1 for how header-like a list of tokens is.
@@ -439,22 +415,16 @@ class RuleEngine:
         )
         return round(score, 4)
 
-    def _sanitize_packed_header(self, tokens: List[Any]) -> List[str]:
-        """Turn promoted header tokens into clean, unique column names."""
-        return unique_headers(tokens)
-
     def _split_delimiter_packed_columns(
         self, df: pd.DataFrame, profile
     ) -> pd.DataFrame:
         """
-        Detect and split columns that are 'packed' with delimiters
-        (Excel 'Text to Columns' equivalent).
+        Split columns 'packed' with delimiters (Excel 'Text to Columns').
 
-        Schema recovery: when the packed column's *label* or its *first data row*
-        looks like a real header (e.g. ``name,id,class,age,number,salary``), the
-        tokens are promoted to genuine column names instead of generic
-        ``col_1..col_n``. Generic names are used only when header confidence is
-        low. The decision and its confidence are recorded in the audit log.
+        A packed header in the column label is promoted to real column names.
+        Splitting ordinary columns needs ``split_packed_columns``; promoting the
+        first data row needs ``promote_packed_header``. Generic ``col_1..n``
+        names are used when header confidence is low.
         """
         result = df.copy()
         promote_header = bool(self.config.get("promote_packed_header", False))
@@ -475,13 +445,11 @@ class RuleEngine:
                 if col not in result.columns:
                     continue
 
-                import csv
-
                 records = [
                     next(csv.reader([str(v)], delimiter=sep)) if pd.notna(v) else []
                     for v in result[col]
                 ]
-                split_df = pd.DataFrame(records, index=result.index)
+                split_df = pd.DataFrame(records, index=result.index, dtype=object)
                 split_df = split_df.replace("", None)
                 width = split_df.shape[1]
                 if width <= 1:
@@ -507,7 +475,7 @@ class RuleEngine:
 
                 drop_first_row = False
                 if conf_from_name >= header_threshold:
-                    new_cols = self._sanitize_packed_header(name_tokens)
+                    new_cols = unique_headers(name_tokens)
                     chosen_conf = conf_from_name
                     header_source = "column label"
                 elif (
@@ -515,7 +483,7 @@ class RuleEngine:
                     and single_column
                     and conf_from_row >= header_threshold
                 ):
-                    new_cols = self._sanitize_packed_header(first_row_tokens)
+                    new_cols = unique_headers(first_row_tokens)
                     drop_first_row = True
                     chosen_conf = conf_from_row
                     header_source = "first data row"
@@ -527,9 +495,8 @@ class RuleEngine:
                 split_df.columns = new_cols
 
                 rows_dropped = 0
-                if drop_first_row and single_column:
+                if drop_first_row:
                     split_df = split_df.iloc[1:]
-                    split_df.columns = new_cols
                     rows_dropped = 1
                     self._record_action(
                         "remove_header",
@@ -583,8 +550,7 @@ class RuleEngine:
     def _remove_empty_rows(self, df: pd.DataFrame) -> pd.DataFrame:
         """Remove rows that are completely empty."""
         empty_mask = df.isna().all(axis=1)
-        empty_count = empty_mask.sum()
-
+        empty_count = int(empty_mask.sum())
         if empty_count > 0:
             df = df[~empty_mask]
             self._record_action(
@@ -593,11 +559,10 @@ class RuleEngine:
                 description=f"Removed {empty_count} completely empty rows",
                 rows_affected=empty_count,
             )
-
         return df
 
     def _remove_empty_columns(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Remove columns that are completely empty."""
+        """Remove columns that are completely empty, except protected ones."""
         empty_mask = df.isna().all()
         protected = {
             normalize_header(c) for c in self.config.get("preserve_columns", [])
@@ -605,8 +570,7 @@ class RuleEngine:
         empty_mask &= pd.Series(
             [normalize_header(c) not in protected for c in df.columns], index=df.columns
         )
-        empty_cols = df.columns[empty_mask].tolist()
-
+        empty_cols = df.columns[empty_mask.to_numpy()].tolist()
         if empty_cols:
             df = df.iloc[:, ~empty_mask.to_numpy()]
             self._record_action(
@@ -615,196 +579,11 @@ class RuleEngine:
                 description=f"Removed {len(empty_cols)} empty columns: {empty_cols}",
                 rows_affected=0,
             )
-
-        return df
-
-    def _repair_unicode(self, df: pd.DataFrame) -> pd.DataFrame:
-        result = df.copy()
-        for col_idx, col in enumerate(df.columns):
-            original_col = _series_at(df, col_idx)
-            if _is_text_like(original_col):
-                non_null_mask = original_col.notna()
-                if not non_null_mask.any():
-                    continue
-
-                cleaned_series = (
-                    original_col[non_null_mask].astype(str).apply(repair_unicode)
-                )
-                changed_mask = original_col[non_null_mask] != cleaned_series
-                changed_indices = changed_mask[changed_mask].index
-
-                if len(changed_indices) > 0:
-                    for idx in changed_indices:
-                        old_val = original_col.loc[idx]
-                        new_val = cleaned_series.loc[idx]
-                        self._record_action(
-                            "clean_text",
-                            col,
-                            row_index=idx,
-                            old_value=old_val,
-                            new_value=new_val,
-                            description="Repaired Unicode (removed zero-width spaces/control chars)",
-                            rows_affected=1,
-                            confidence=0.95,
-                        )
-                    updated_col = original_col.copy()
-                    updated_col.loc[changed_indices] = cleaned_series.loc[
-                        changed_indices
-                    ]
-                    result = _replace_column_at(result, col_idx, updated_col)
-        return result
-
-    def _apply_majority_type_fixes(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Applies word-number and spoken-digit conversions based on majority type."""
-        result = df.copy()
-        for col_idx, col in enumerate(df.columns):
-            series = _series_at(result, col_idx)
-            if not _is_text_like(series):
-                continue
-
-            info = classify_majority_type(series)
-            target_type = info["target_type"]
-            if "phone" in str(col).lower() or "mobile" in str(col).lower():
-                target_type = "phone"
-            elif (
-                series.dropna()
-                .map(lambda v: parse_english_number(str(v)) is not None)
-                .mean()
-                >= 0.7
-            ):
-                target_type = "numeric"
-            self.logger.debug(
-                f"DEBUG: Column {col} target_type={target_type} confidence={info['confidence']}"
-            )
-            updated_col = series.copy()
-            changed = False
-
-            if target_type == "numeric":
-                # Apply word number conversion
-                number_word_pattern = re.compile(
-                    r"\b("
-                    r"zero|one|two|three|four|five|six|seven|eight|nine|"
-                    r"ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|"
-                    r"seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|"
-                    r"sixty|seventy|eighty|ninety|hundred|thousand|lakh|"
-                    r"crore|million|billion"
-                    r")\b",
-                    re.IGNORECASE,
-                )
-                for idx, val in series.items():
-                    if pd.isna(val):
-                        continue
-                    if isinstance(val, str) and number_word_pattern.search(val):
-                        parsed = parse_english_number(val)
-                        if parsed is not None:
-                            self._record_action(
-                                "clean_text",
-                                col,
-                                row_index=idx,
-                                old_value=val,
-                                new_value=parsed,
-                                description="Converted English word number to numeric",
-                                rows_affected=1,
-                                confidence=0.9,
-                            )
-                            updated_col.loc[idx] = parsed
-                            changed = True
-            elif target_type == "phone":
-                # Apply spoken digit conversion
-                for idx, val in series.items():
-                    if pd.isna(val):
-                        continue
-                    if isinstance(val, str) and any(c.isalpha() for c in val):
-                        parsed = parse_spoken_digits(val)
-                        if parsed is not None:
-                            self._record_action(
-                                "clean_text",
-                                col,
-                                row_index=idx,
-                                old_value=val,
-                                new_value=parsed,
-                                description="Converted spoken digits to phone number string",
-                                rows_affected=1,
-                                confidence=0.9,
-                            )
-                            updated_col.loc[idx] = parsed
-                            changed = True
-            if changed:
-                result = _replace_column_at(result, col_idx, updated_col)
-        return result
-
-    def _strip_whitespace(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Strip leading/trailing whitespace from string columns."""
-        total_affected = 0
-        object_column_indices = _text_column_indices(df)
-
-        for col_idx in object_column_indices:
-            col = df.columns[col_idx]
-            series = _series_at(df, col_idx)
-            # Count cells with whitespace issues
-            original = series.astype(str)
-            stripped = original.str.strip()
-            affected = (original != stripped) & series.notna()
-            affected_count = int(affected.sum())
-
-            if affected_count > 0:
-                before_sample = (
-                    series.loc[affected].head(1).values[0] if affected.any() else None
-                )
-                df.iloc[:, col_idx] = series.apply(
-                    lambda x: x.strip() if isinstance(x, str) else x
-                )
-                updated_series = _series_at(df, col_idx)
-                after_sample = (
-                    updated_series.loc[affected].head(1).values[0]
-                    if affected.any()
-                    else None
-                )
-
-                total_affected += affected_count
-                self._record_action(
-                    action_type="strip_whitespace",
-                    column=col,
-                    description=f"Stripped whitespace from {affected_count} values in '{col}'",
-                    rows_affected=affected_count,
-                    old_value=repr(before_sample)
-                    if before_sample is not None
-                    else None,
-                    new_value=repr(after_sample) if after_sample is not None else None,
-                )
-
-        return df
-
-    def _fix_empty_strings(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Replace empty strings with NaN."""
-        total_affected = 0
-        object_column_indices = _text_column_indices(df)
-
-        for col_idx in object_column_indices:
-            col = df.columns[col_idx]
-            series = _series_at(df, col_idx)
-            empty_mask = series.astype(str).str.strip() == ""
-            empty_mask = empty_mask & series.notna()
-            empty_count = int(empty_mask.sum())
-
-            if empty_count > 0:
-                df.iloc[:, col_idx] = series.mask(empty_mask, np.nan)
-                total_affected += empty_count
-                self._record_action(
-                    action_type="fix_empty_strings",
-                    column=col,
-                    description=f"Converted {empty_count} empty strings to null in '{col}'",
-                    rows_affected=empty_count,
-                    old_value="''",
-                    new_value="NaN",
-                )
-
         return df
 
     def _remove_duplicates(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Remove duplicate rows."""
-        duplicate_count = df.duplicated(keep=self.duplicate_keep).sum()
-
+        """Remove exact duplicate rows."""
+        duplicate_count = int(df.duplicated(keep=self.duplicate_keep).sum())
         if duplicate_count > 0:
             df = df.drop_duplicates(keep=self.duplicate_keep)
             self._record_action(
@@ -813,40 +592,311 @@ class RuleEngine:
                 description=f"Removed {duplicate_count} duplicate rows (keeping {self.duplicate_keep})",
                 rows_affected=duplicate_count,
             )
-
         return df
 
+    # ------------------------------------------------------------------
+    # Text cleaning
+    # ------------------------------------------------------------------
+    def _strip_whitespace(self, df: pd.DataFrame) -> pd.DataFrame:
+        return self._fix_text_columns(
+            df,
+            lambda s: s.str.strip(),
+            "strip_whitespace",
+            "Stripped whitespace from {count} values in '{column}'",
+        )
+
+    def _clean_non_printable(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Remove ASCII control characters (Excel CLEAN); keeps tab and newlines."""
+        return self._fix_text_columns(
+            df,
+            lambda s: s.str.replace(NON_PRINTABLE, "", regex=True),
+            "clean_non_printable",
+            "Removed non-printable characters from {count} values in '{column}'",
+        )
+
+    def _normalize_spaces(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Collapse whitespace runs to one space (Power Query Text.Clean style)."""
+        return self._fix_text_columns(
+            df,
+            lambda s: s.str.replace(r"\s+", " ", regex=True),
+            "normalize_spaces",
+            "Normalized repeated whitespace in {count} values in '{column}'",
+        )
+
+    def _repair_unicode(self, df: pd.DataFrame) -> pd.DataFrame:
+        return self._fix_text_columns(
+            df,
+            lambda s: s.map(repair_unicode),
+            "clean_text",
+            "Repaired Unicode in {count} values in '{column}' (mojibake, zero-width and control characters)",
+            confidence=0.95,
+        )
+
+    def _fix_empty_strings(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Replace empty or whitespace-only strings with null."""
+        for col_idx in _text_column_indices(df):
+            series = _series_at(df, col_idx)
+            blank = series.map(lambda v: _is_str(v) and not v.strip()).to_numpy(
+                dtype=bool
+            )
+            count = int(blank.sum())
+            if count:
+                values = series.to_numpy(dtype=object, copy=True)
+                values[blank] = np.nan
+                df = _replace_column_at(df, col_idx, values)
+                col = df.columns[col_idx]
+                self._record_action(
+                    action_type="fix_empty_strings",
+                    column=col,
+                    description=f"Converted {count} empty strings to null in '{col}'",
+                    rows_affected=count,
+                    old_value="''",
+                    new_value="NaN",
+                )
+        return df
+
+    def _standardize_nulls(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Convert configured null markers (case-insensitive) to real nulls."""
+        markers = {
+            str(m).strip().lower()
+            for m in self.config.get("null_markers", DEFAULT_NULL_MARKERS)
+        }
+        for col_idx in _text_column_indices(df):
+            series = _series_at(df, col_idx)
+            mask = series.map(
+                lambda v: _is_str(v) and v.strip().lower() in markers
+            ).to_numpy(dtype=bool)
+            count = int(mask.sum())
+            if count:
+                values = series.to_numpy(dtype=object, copy=True)
+                values[mask] = np.nan
+                df = _replace_column_at(df, col_idx, values)
+                col = df.columns[col_idx]
+                self._record_action(
+                    action_type="standardize_nulls",
+                    column=col,
+                    description=f"Converted {count} null markers to null in '{col}'",
+                    rows_affected=count,
+                )
+        return df
+
+    # ------------------------------------------------------------------
+    # Value standardization
+    # ------------------------------------------------------------------
+    def _apply_majority_type_fixes(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Convert English word numbers and spoken phone digits (opt-in)."""
+        for col_idx in _text_column_indices(df):
+            col = df.columns[col_idx]
+            series = _series_at(df, col_idx)
+            if "phone" in str(col).lower() or "mobile" in str(col).lower():
+                target = "phone"
+            elif (
+                series.dropna()
+                .map(lambda v: parse_english_number(str(v)) is not None)
+                .mean()
+                >= 0.7
+            ):
+                target = "numeric"
+            else:
+                target = classify_majority_type(series)["target_type"]
+
+            if target == "numeric":
+
+                def convert(value):
+                    if _is_str(value) and NUMBER_WORDS.search(value):
+                        parsed = parse_english_number(value)
+                        return value if parsed is None else parsed
+                    return value
+
+                description = (
+                    "Converted {count} English word numbers to numbers in '{column}'"
+                )
+            elif target == "phone":
+
+                def convert(value):
+                    if _is_str(value) and any(c.isalpha() for c in value):
+                        parsed = parse_spoken_digits(value)
+                        return value if parsed is None else parsed
+                    return value
+
+                description = "Converted {count} spoken digit sequences to phone numbers in '{column}'"
+            else:
+                continue
+
+            df = self._fix_text_column(
+                df,
+                col_idx,
+                lambda s: s.map(convert).astype(object),
+                "clean_text",
+                description,
+                confidence=0.9,
+            )
+        return df
+
+    def _standardize_case(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Use the most frequent casing for case-only variants (opt-in)."""
+        for col_idx in _text_column_indices(df):
+            series = _series_at(df, col_idx)
+            text = series[series.map(_is_str).to_numpy(dtype=bool)]
+            if text.empty:
+                continue
+            lowered = text.str.lower()
+            if text.nunique() <= lowered.nunique() or lowered.nunique() >= 100:
+                continue
+            counts = text.value_counts()
+            preferred = {}
+            for value, _count in counts.items():  # most frequent first
+                preferred.setdefault(value.lower(), value)
+            df = self._fix_text_column(
+                df,
+                col_idx,
+                lambda s: s.map(lambda v: preferred.get(v.lower(), v)),
+                "standardize_case",
+                "Standardized case inconsistencies in {count} values in '{column}'",
+            )
+        return df
+
+    def _apply_category_aliases(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Replace values using explicit per-column alias maps (category_aliases)."""
+        configured = self.config.get("category_aliases", {})
+        aliases_by_column = {normalize_header(k): v for k, v in configured.items()}
+        for col_idx in _text_column_indices(df):
+            col = df.columns[col_idx]
+            aliases = configured.get(str(col)) or aliases_by_column.get(
+                normalize_header(col)
+            )
+            if not aliases:
+                continue
+            df = self._fix_text_column(
+                df,
+                col_idx,
+                lambda s: s.map(lambda v: aliases.get(v, v)),
+                "standardize_category",
+                "Applied configured aliases to {count} values in '{column}'",
+            )
+        return df
+
+    def _clean_currency_symbols(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Remove leading/trailing currency symbols ($, €, £, ¥, …) (opt-in)."""
+        return self._fix_text_columns(
+            df,
+            lambda s: (
+                s.str.replace(CURRENCY_TRAILING, "", regex=True)
+                .str.replace(CURRENCY_LEADING, "", regex=True)
+                .str.strip()
+            ),
+            "clean_currency",
+            "Removed currency symbols from {count} values in '{column}'",
+        )
+
+    def _clean_percentages(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Convert a column made only of percentage tokens to decimals (50% -> 0.5)."""
+        for col_idx in _text_column_indices(df):
+            col = df.columns[col_idx]
+            series = _series_at(df, col_idx)
+            non_null = series.dropna().astype(str).str.strip()
+            if non_null.empty or not non_null.str.match(PERCENTAGE.pattern).all():
+                continue
+
+            def convert(value):
+                if pd.isna(value):
+                    return value
+                number = parse_number(PERCENTAGE.match(str(value).strip()).group(1))
+                return value if number is None else number / 100
+
+            converted = series.map(convert)
+            if converted.dropna().map(lambda v: isinstance(v, str)).any():
+                continue  # an unparseable token such as "1.2.3%": keep the column
+            df = _replace_column_at(df, col_idx, converted.astype(float))
+            self._record_action(
+                action_type="clean_percentages",
+                column=col,
+                description=f"Converted {len(non_null)} percentage values to decimals in '{col}' (e.g., 50% → 0.5)",
+                rows_affected=len(non_null),
+            )
+        return df
+
+    def _validate_emails(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Lowercase valid emails; keep invalid ones unchanged and audit them."""
+        for col_idx in _text_column_indices(df):
+            col = df.columns[col_idx]
+            if "email" not in str(col).lower():
+                continue
+            series = _series_at(df, col_idx)
+            text = series[series.map(_is_str).to_numpy(dtype=bool)]
+            invalid = int((~text.str.strip().str.match(EMAIL)).sum())
+            df = self._fix_text_column(
+                df,
+                col_idx,
+                lambda s: s.where(~s.str.strip().str.match(EMAIL), s.str.lower()),
+                "validate_email",
+                "Lowercased {count} valid emails in '{column}'",
+            )
+            if invalid:
+                sample = text[~text.str.strip().str.match(EMAIL)].iloc[0]
+                self._record_action(
+                    action_type="validate_email",
+                    column=col,
+                    old_value=sample,
+                    new_value=sample,
+                    was_applied=False,
+                    description=f"Retained {invalid} badly formatted emails in '{col}' for review",
+                    rows_affected=invalid,
+                    confidence=0.95,
+                )
+        return df
+
+    def _validate_phones(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Strip spaces, dots, dashes and brackets from well-formed phone numbers."""
+        for col_idx in _text_column_indices(df):
+            name = str(df.columns[col_idx]).lower()
+            if not any(t in name for t in ("phone", "mobile", "fax")):
+                continue
+            df = self._fix_text_column(
+                df,
+                col_idx,
+                lambda s: s.map(
+                    lambda v: re.sub(r"[\s().-]", "", v) if PHONE.fullmatch(v) else v
+                ),
+                "validate_phone",
+                "Standardized {count} phone numbers in '{column}'",
+            )
+        return df
+
+    # ------------------------------------------------------------------
+    # Dates and types
+    # ------------------------------------------------------------------
     def _column_spec(self, col):
         configured = self.config.get("column_types", {})
         raw = configured.get(str(col), configured.get(normalize_header(col), {}))
         return {"type": raw} if isinstance(raw, str) else raw
 
     def _standardize_dates(self, df):
-        result = df.copy()
+        result = df
         for i, col in enumerate(result.columns):
             series = result.iloc[:, i]
             spec = self._column_spec(col)
-            if spec.get("type") in {"text", "id", "numeric", "integer", "boolean"}:
+            declared = spec.get("type")
+            if declared in {"text", "id", "numeric", "integer", "boolean"}:
                 continue
             if (
                 is_identifier(col, series)
                 or (
                     pd.api.types.is_numeric_dtype(series)
-                    and spec.get("type") not in {"date", "datetime"}
+                    and declared not in {"date", "datetime"}
                 )
                 or pd.api.types.is_datetime64_any_dtype(series)
             ):
                 continue
             if (
-                spec.get("type") not in {"date", "datetime"}
+                declared not in {"date", "datetime"}
                 and infer_column_type(series) != "datetime"
             ):
                 continue
+            dayfirst = spec.get("dayfirst", self.config.get("dayfirst"))
             parsed = series.map(
                 lambda v: parse_date(
-                    v,
-                    dayfirst=spec.get("dayfirst", self.config.get("dayfirst")),
-                    date_format=spec.get("format"),
+                    v, dayfirst=dayfirst, date_format=spec.get("format")
                 )
             )
             valid = parsed.notna() & series.notna()
@@ -855,7 +905,7 @@ class RuleEngine:
             invalid = series.notna() & ~valid
             if invalid.any():
                 updated = series.astype(object).copy()
-                updated.loc[valid] = parsed.loc[valid].map(lambda v: v.isoformat())
+                updated[valid] = parsed[valid].map(lambda v: v.isoformat())
                 self._record_action(
                     "date_review",
                     col,
@@ -867,6 +917,7 @@ class RuleEngine:
                 try:
                     updated = pd.to_datetime(parsed, errors="raise")
                 except (ValueError, TypeError):
+                    # Mixed timezone offsets: keep ISO text with each offset.
                     updated = parsed.map(
                         lambda v: v.isoformat() if pd.notna(v) else None
                     )
@@ -880,28 +931,18 @@ class RuleEngine:
         return result
 
     def _coerce_types(self, df):
-        result = df.copy()
-        bool_map = {
-            "true": True,
-            "false": False,
-            "yes": True,
-            "no": False,
-            "y": True,
-            "n": False,
-            "t": True,
-            "f": False,
-            "on": True,
-            "off": False,
-        }
+        result = df
         for i, col in enumerate(result.columns):
             series = result.iloc[:, i]
             spec = self._column_spec(col)
             target = spec.get("type")
-            if target in {"text", "id"} or is_identifier(
-                col, series if target is None else None
+            if target in {"text", "id"} or (
+                target is None and is_identifier(col, series)
             ):
                 result = _replace_column_at(
-                    result, i, series.map(lambda v: str(v) if pd.notna(v) else None)
+                    result,
+                    i,
+                    np.array([_identifier_text(v) for v in series], dtype=object),
                 )
                 continue
             if not _is_text_like(series) or target in {"date", "datetime"}:
@@ -911,16 +952,14 @@ class RuleEngine:
                 continue
             lowered = non_null.astype(str).str.strip().str.lower()
             mapping = (
-                {**bool_map, "1": True, "0": False} if target == "boolean" else bool_map
+                {**BOOLEAN_MAP, "1": True, "0": False}
+                if target == "boolean"
+                else BOOLEAN_MAP
             )
             if lowered.isin(mapping).all():
-                updated = (
-                    series.astype(str)
-                    .str.strip()
-                    .str.lower()
-                    .map(mapping)
-                    .astype("boolean")
-                )
+                updated = series.map(
+                    lambda v: mapping[str(v).strip().lower()] if pd.notna(v) else None
+                ).astype("boolean")
                 result = _replace_column_at(result, i, updated)
                 self._record_action(
                     "coerce_boolean",
@@ -929,34 +968,33 @@ class RuleEngine:
                     rows_affected=len(non_null),
                 )
                 continue
-            numbers = series.map(
-                lambda v: parse_number(
-                    v,
-                    spec.get(
-                        "decimal_separator", self.config.get("decimal_separator", ".")
-                    ),
-                    spec.get(
-                        "thousands_separator",
-                        self.config.get("thousands_separator", ","),
-                    ),
-                )
+            decimal = spec.get(
+                "decimal_separator", self.config.get("decimal_separator", ".")
             )
+            thousands = spec.get(
+                "thousands_separator", self.config.get("thousands_separator", ",")
+            )
+            numbers = series.map(lambda v: parse_number(v, decimal, thousands))
             if numbers[series.notna()].notna().all():
-                if (
-                    target == "integer"
-                    and not numbers.dropna().map(lambda v: float(v).is_integer()).all()
-                ):
+                present = numbers.dropna()
+                integral = present.map(lambda v: float(v).is_integer()).all()
+                if target == "integer" and not integral:
+                    self._record_action(
+                        "numeric_review",
+                        col,
+                        description=f"Retained non-integer values in integer column '{col}' for review",
+                        rows_affected=int(
+                            (~present.map(lambda v: float(v).is_integer())).sum()
+                        ),
+                        was_applied=False,
+                    )
                     continue
-                if (
-                    numbers.dropna()
-                    .map(lambda v: float(v).is_integer() and -(2**63) <= v < 2**63)
-                    .all()
-                ):
-                    updated = pd.Series(
-                        pd.array(numbers, dtype="Int64"), index=series.index
+                if integral and present.map(lambda v: -(2**63) <= v < 2**63).all():
+                    updated = pd.array(
+                        [None if pd.isna(v) else int(v) for v in numbers], dtype="Int64"
                     )
                 else:
-                    updated = pd.to_numeric(numbers)
+                    updated = pd.to_numeric(numbers).astype(float)
                 result = _replace_column_at(result, i, updated)
                 self._record_action(
                     "coerce_numeric",
@@ -975,20 +1013,16 @@ class RuleEngine:
         return result
 
     def _clean_column_names(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Clean and standardize column names."""
+        """Normalize headers to unique lower-case Unicode names."""
         original_names = list(df.columns)
-
         final_names = unique_headers(df.columns)
-
-        # Check if any names changed
         changed = [
             i
             for i, (old, new) in enumerate(zip(original_names, final_names))
             if old != new
         ]
-
         if changed:
-            df.columns = final_names
+            df = df.set_axis(final_names, axis=1)
             self._record_action(
                 action_type="clean_column_names",
                 column=None,
@@ -997,372 +1031,4 @@ class RuleEngine:
                 old_value=str(original_names[:3]),
                 new_value=str(final_names[:3]),
             )
-
         return df
-
-    # ========================================================================
-    # NEW METHODS: Power BI / Excel / Tableau Operations
-    # ========================================================================
-
-    def _clean_non_printable(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Remove non-printable characters (Excel CLEAN function equivalent)."""
-        total_affected = 0
-        object_column_indices = _text_column_indices(df)
-
-        for col_idx in object_column_indices:
-            col = df.columns[col_idx]
-            series = _series_at(df, col_idx)
-            # Pattern for non-printable characters (ASCII 0-31 except tab/newline)
-            pattern = r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
-
-            mask = series.astype(str).str.contains(pattern, regex=True, na=False)
-            affected_count = int(mask.sum())
-
-            if affected_count > 0:
-                df.iloc[:, col_idx] = series.apply(
-                    lambda x: re.sub(pattern, "", str(x)) if pd.notna(x) else x
-                )
-                total_affected += affected_count
-                self._record_action(
-                    action_type="clean_non_printable",
-                    column=col,
-                    description=f"Removed non-printable characters from {affected_count} values in '{col}'",
-                    rows_affected=affected_count,
-                )
-
-        return df
-
-    def _normalize_spaces(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Normalize multiple spaces to single space (Power BI Text.Clean equivalent)."""
-        total_affected = 0
-        object_column_indices = _text_column_indices(df)
-
-        for col_idx in object_column_indices:
-            col = df.columns[col_idx]
-            series = _series_at(df, col_idx)
-            original = series.astype(str)
-            # Replace multiple spaces with single space
-            normalized = original.str.replace(r"\s+", " ", regex=True)
-
-            mask = (original != normalized) & series.notna()
-            affected_count = int(mask.sum())
-
-            if affected_count > 0:
-                df.iloc[:, col_idx] = series.apply(
-                    lambda x: (
-                        re.sub(r"\s+", " ", str(x))
-                        if pd.notna(x) and isinstance(x, str)
-                        else x
-                    )
-                )
-                total_affected += affected_count
-                self._record_action(
-                    action_type="normalize_spaces",
-                    column=col,
-                    description=f"Normalized multiple spaces to single space in {affected_count} values in '{col}'",
-                    rows_affected=affected_count,
-                )
-
-        return df
-
-    def _standardize_nulls(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Standardize various null representations to proper NaN."""
-        null_patterns = self.config.get(
-            "null_markers", ["", "null", "none", "nan", "n/a"]
-        )
-
-        total_affected = 0
-
-        for col_idx in _text_column_indices(df):
-            col = df.columns[col_idx]
-            series = _series_at(df, col_idx)
-            mask = series.astype(str).str.lower().str.strip().isin(null_patterns)
-            affected_count = mask.sum()
-
-            if affected_count > 0:
-                updated_col = series.copy()
-                updated_col.loc[mask] = np.nan
-                df = _replace_column_at(df, col_idx, updated_col)
-                total_affected += affected_count
-                self._record_action(
-                    action_type="standardize_nulls",
-                    column=col,
-                    description=f"Converted {affected_count} null-like values (NA, N/A, NULL, etc.) to proper null in '{col}'",
-                    rows_affected=affected_count,
-                )
-
-        return df
-
-    def _standardize_case(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Standardize case for categorical columns (Title Case for names, etc.)."""
-        for col_idx in _text_column_indices(df):
-            col = df.columns[col_idx]
-            series = _series_at(df, col_idx)
-            non_null = series.dropna()
-
-            if len(non_null) == 0:
-                continue
-
-            # Check if it's likely a categorical column with inconsistent case
-            unique_values = non_null.astype(str).str.strip()
-            unique_lower = unique_values.str.lower().nunique()
-            unique_original = unique_values.nunique()
-
-            # If lowercasing reduces unique count significantly, there's case inconsistency
-            if unique_original > unique_lower and unique_lower < 100:
-                # Group values by lowercase version and pick most common form
-                value_counts = unique_values.value_counts()
-                case_map = {}
-
-                for val in unique_values.unique():
-                    lower_val = str(val).lower()
-                    if lower_val not in case_map:
-                        # Find all variations of this value
-                        variations = [
-                            v
-                            for v in unique_values.unique()
-                            if str(v).lower() == lower_val
-                        ]
-                        # Pick the one with highest count
-                        best = max(variations, key=lambda x: value_counts.get(x, 0))
-                        for var in variations:
-                            case_map[var] = best
-
-                # Count actual changes
-                changes = sum(
-                    1
-                    for val in series.dropna()
-                    if str(val) in case_map and str(val) != case_map.get(str(val))
-                )
-
-                if changes > 0:
-                    updated_col = series.apply(
-                        lambda x: case_map.get(str(x), x) if pd.notna(x) else x
-                    )
-                    df = _replace_column_at(df, col_idx, updated_col)
-                    self._record_action(
-                        action_type="standardize_case",
-                        column=col,
-                        description=f"Standardized case inconsistencies in {changes} values in '{col}'",
-                        rows_affected=changes,
-                    )
-
-        return df
-
-    def _standardize_common_categories(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Fix common categorical noise in exported business/reference fields."""
-        result = df.copy()
-
-        for col_idx in _text_column_indices(result):
-            col = result.columns[col_idx]
-            series = _series_at(result, col_idx)
-            name = str(col).lower().strip()
-
-            if "country" not in name:
-                continue
-
-            aliases = self.config.get("category_aliases", {}).get(str(col), {})
-
-            def clean_country(value):
-                return aliases.get(str(value), value) if pd.notna(value) else value
-
-            cleaned = series.apply(clean_country)
-            changed_mask = (series.astype(str) != cleaned.astype(str)) & series.notna()
-            changed_count = int(changed_mask.sum())
-            if changed_count:
-                result = _replace_column_at(result, col_idx, cleaned)
-                self._record_action(
-                    action_type="standardize_category",
-                    column=col,
-                    description=f"Standardized {changed_count} country/category values in '{col}'",
-                    rows_affected=changed_count,
-                    confidence=0.9,
-                )
-
-        return result
-
-    def _clean_currency_symbols(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Remove currency symbols from numeric columns ($, €, £, ¥, etc.)."""
-        currency_pattern = r"^[\$€£¥₹₽₩฿]\s*"
-        trailing_pattern = r"\s*[\$€£¥₹₽₩฿]$"
-
-        for col_idx in _text_column_indices(df):
-            col = df.columns[col_idx]
-            series = _series_at(df, col_idx)
-            non_null = series.dropna().astype(str)
-
-            # Check if column contains currency symbols
-            has_currency = non_null.str.contains(
-                currency_pattern, regex=True, na=False
-            ).any()
-            has_trailing = non_null.str.contains(
-                trailing_pattern, regex=True, na=False
-            ).any()
-
-            if has_currency or has_trailing:
-                affected_count = non_null.str.contains(
-                    currency_pattern + "|" + trailing_pattern, regex=True, na=False
-                ).sum()
-
-                if affected_count > 0:
-                    # Remove currency symbols
-                    updated_col = series.apply(
-                        lambda x: (
-                            re.sub(
-                                currency_pattern,
-                                "",
-                                re.sub(trailing_pattern, "", str(x)),
-                            ).strip()
-                            if pd.notna(x)
-                            else x
-                        )
-                    )
-                    df = _replace_column_at(df, col_idx, updated_col)
-                    self._record_action(
-                        action_type="clean_currency",
-                        column=col,
-                        description=f"Removed currency symbols from {affected_count} values in '{col}'",
-                        rows_affected=affected_count,
-                    )
-
-        return df
-
-    def _clean_percentages(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Convert percentage strings to decimal values (e.g., '50%' -> 0.5)."""
-        percentage_pattern = r"^([+-]?[\d,\.]+)\s*%$"
-
-        for col_idx in _text_column_indices(df):
-            col = df.columns[col_idx]
-            series = _series_at(df, col_idx)
-            non_null = series.dropna().astype(str)
-
-            # Check if column contains percentage values
-            matches = non_null.str.match(percentage_pattern, na=False)
-            affected_count = matches.sum()
-
-            if (
-                affected_count == len(non_null) and affected_count > 0
-            ):  # At least 50% are percentages
-
-                def convert_pct(x):
-                    if pd.isna(x):
-                        return x
-                    match = re.match(percentage_pattern, str(x).strip())
-                    if match:
-                        try:
-                            return float(match.group(1).replace(",", "")) / 100
-                        except Exception:
-                            return x
-                    return x
-
-                updated_col = series.apply(convert_pct)
-                df = _replace_column_at(df, col_idx, updated_col)
-                self._record_action(
-                    action_type="clean_percentages",
-                    column=col,
-                    description=f"Converted {affected_count} percentage values to decimals in '{col}' (e.g., 50% → 0.5)",
-                    rows_affected=affected_count,
-                )
-
-        return df
-
-    def _validate_emails(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Validate and lowercase emails, replacing invalid ones with NaN."""
-        email_pattern = r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
-        for col_idx, col in enumerate(df.columns):
-            series = _series_at(df, col_idx)
-            if not _is_text_like(series):
-                continue
-            if "email" in col.lower():
-                non_null = series.dropna().astype(str).str.strip()
-                matches = non_null.str.match(email_pattern)
-                updated_col = series.copy()
-                changed = False
-
-                # Lowercase valid emails
-                if len(non_null) > 0:
-                    lowered = non_null.str.lower()
-                    for idx in non_null[matches].index:
-                        old_value = series.loc[idx]
-                        new_value = lowered.loc[idx]
-                        if str(old_value) != str(new_value):
-                            updated_col.loc[idx] = new_value
-                            changed = True
-                            self._record_action(
-                                action_type="validate_email",
-                                column=col,
-                                row_index=idx,
-                                old_value=old_value,
-                                new_value=new_value,
-                                description=f"Lowercased valid email in '{col}'",
-                                rows_affected=1,
-                            )
-
-                invalid_indices = non_null[~matches].index
-                for idx in invalid_indices:
-                    old_value = series.loc[idx]
-                    self._record_action(
-                        action_type="validate_email",
-                        column=col,
-                        row_index=idx,
-                        old_value=old_value,
-                        new_value=old_value,
-                        was_applied=False,
-                        description=f"Retained badly formatted email in '{col}'",
-                        rows_affected=1,
-                        confidence=0.95,
-                    )
-                if changed:
-                    df = _replace_column_at(df, col_idx, updated_col)
-        return df
-
-    def _validate_phones(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Standardize phone numbers by stripping non-numeric characters."""
-        for col_idx in _text_column_indices(df):
-            col = df.columns[col_idx]
-            series = _series_at(df, col_idx)
-            if (
-                "phone" in col.lower()
-                or "mobile" in col.lower()
-                or "fax" in col.lower()
-            ):
-                non_null = series.dropna().astype(str)
-                # Strip everything except digits and +
-                cleaned = non_null.apply(
-                    lambda x: (
-                        re.sub(r"[\s().-]", "", x)
-                        if re.fullmatch(r"\+?[\d\s().-]{7,25}", x)
-                        else x
-                    )
-                )
-                affected = cleaned != non_null
-                affected_count = affected.sum()
-
-                if affected_count > 0:
-                    updated_col = series.copy()
-                    updated_col.loc[non_null.index] = cleaned
-                    df = _replace_column_at(df, col_idx, updated_col)
-                    self._record_action(
-                        action_type="validate_phone",
-                        column=col,
-                        description=f"Standardized {affected_count} phone numbers in '{col}'",
-                        rows_affected=affected_count,
-                    )
-        return df
-
-
-def apply_rules(
-    df: pd.DataFrame, config: Optional[Dict[str, Any]] = None
-) -> RuleEngineResult:
-    """
-    Convenience function to apply rule-based cleaning.
-
-    Args:
-        df: DataFrame to clean
-        config: Optional configuration
-
-    Returns:
-        RuleEngineResult
-    """
-    engine = RuleEngine(config)
-    return engine.clean(df)

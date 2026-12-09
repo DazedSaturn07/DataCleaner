@@ -1,39 +1,60 @@
 """
 Data Validator for the Hybrid Intelligent Dataset Cleaner.
-Provides comprehensive data validation checks for quality assurance.
 
-Based on industry best practices:
-- Format checks
-- Range validation
-- Cross-field consistency
-- Business rule validation
-- Date logic validation
+Flags suspicious values for review and never deletes data:
+- numeric range rules matched on column-name words
+- date logic (future birth/order dates, dates before 1900)
+- cross-column consistency (start <= end, min <= max)
+- case variants in categories and mixed number formats (informational)
+
+Also provides the pipeline safety checks that reconcile input and output.
 """
 
-import pandas as pd
-from typing import Dict, List, Any, Optional, cast
+import re
 from dataclasses import dataclass
 from datetime import datetime
-from numbers import Integral
+from typing import Any, Dict, List, Optional
 
+import pandas as pd
+
+from .parsing import DATE_NAME_HINTS, date_share, name_has_hint, normalize_header
 from .utils import get_logger, infer_column_type
 
 
 def _select_series(df: pd.DataFrame, col: Any) -> pd.Series:
     """Return a single Series for a column name, even if duplicate names exist."""
     data = df[col]
-    if isinstance(data, pd.Series):
-        return data
-    return next(iter(data.items()))[1]
+    return data if isinstance(data, pd.Series) else data.iloc[:, 0]
 
 
-def _collect_future_row_indices(series: pd.Series, cutoff: datetime) -> List[int]:
-    """Collect integer row indices for datetime values after a cutoff."""
-    row_indices: List[int] = []
-    for idx, value in series.items():
-        if pd.notna(value) and value > cutoff and isinstance(idx, Integral):
-            row_indices.append(int(idx))
-    return row_indices
+def _name_tokens(name: Any) -> List[str]:
+    return [t for t in re.split(r"[^0-9a-z]+", normalize_header(name)) if t]
+
+
+def _as_datetimes(series: pd.Series) -> pd.Series:
+    """Datetime view of a column (UTC for timezone-aware values); invalid -> NaT."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series.dt.tz_convert("UTC") if series.dt.tz is not None else series
+    parsed = pd.to_datetime(series, errors="coerce", format="ISO8601", utc=True)
+    has_offset = series.astype(str).str.contains(r"(?:[+-]\d{2}:?\d{2}|Z)$", regex=True)
+    # Naive text dates stay naive so they compare with naive dates.
+    return parsed if has_offset.any() else parsed.dt.tz_localize(None)
+
+
+def _is_date_column(name: Any, series: pd.Series) -> bool:
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return True
+    if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series):
+        return False
+    hinted = name_has_hint(name, DATE_NAME_HINTS) or bool(
+        set(_name_tokens(name)) & DATE_COLUMN_TOKENS
+    )
+    return hinted and date_share(series) >= 0.5
+
+
+def _now_like(values: pd.Series) -> pd.Timestamp:
+    tz = getattr(values.dt, "tz", None)
+    return pd.Timestamp.now(tz=tz)
 
 
 # ============================================================================
@@ -43,9 +64,9 @@ def _collect_future_row_indices(series: pd.Series, cutoff: datetime) -> List[int
 class ValidationIssue:
     """Record of a single validation issue."""
 
-    issue_type: str  # 'range', 'date_logic', 'consistency', 'format', 'business_rule'
+    issue_type: str  # 'range', 'date_logic', 'consistency', 'format'
     column: str
-    row_indices: List[int]
+    row_indices: List[Any]
     description: str
     severity: str = "warning"  # 'warning', 'error', 'info'
     suggested_fix: Optional[str] = None
@@ -63,41 +84,9 @@ class ValidationResult:
     validation_timestamp: str
 
 
-def _build_future_date_issue(
-    series: pd.Series, column_name: str, column_name_lower: str, cutoff: datetime
-) -> Optional[ValidationIssue]:
-    """Build a future-date validation issue when applicable."""
-    future_check_patterns = [
-        "birth",
-        "born",
-        "created",
-        "added",
-        "joined",
-        "start",
-        "order",
-        "purchase",
-    ]
-    if not any(pattern in column_name_lower for pattern in future_check_patterns):
-        return None
-
-    future_indices = _collect_future_row_indices(series, cutoff)
-    if not future_indices:
-        return None
-
-    return ValidationIssue(
-        issue_type="date_logic",
-        column=column_name,
-        row_indices=future_indices[:100],
-        description=f"Found {len(future_indices)} future dates in '{column_name}' (may be invalid)",
-        severity="warning",
-        suggested_fix="Verify future dates are intentional",
-    )
-
-
-# ============================================================================
-# DATE COLUMN DETECTION PATTERNS
-# ============================================================================
-DATE_COLUMN_PATTERNS = [
+# Words that mark a column as a date (with value evidence) or a date that
+# should not lie in the future.
+DATE_COLUMN_TOKENS = {
     "date",
     "time",
     "timestamp",
@@ -106,6 +95,7 @@ DATE_COLUMN_PATTERNS = [
     "modified",
     "born",
     "birth",
+    "dob",
     "start",
     "end",
     "expires",
@@ -116,7 +106,20 @@ DATE_COLUMN_PATTERNS = [
     "registered",
     "purchased",
     "ordered",
-]
+}
+NO_FUTURE_TOKENS = {
+    "birth",
+    "born",
+    "dob",
+    "created",
+    "added",
+    "joined",
+    "registered",
+    "purchased",
+    "ordered",
+    "order",
+    "purchase",
+}
 
 
 # ============================================================================
@@ -124,30 +127,18 @@ DATE_COLUMN_PATTERNS = [
 # ============================================================================
 class DataValidator:
     """
-    Comprehensive data validator that checks for:
-    - Numeric range violations (impossible values)
-    - Date logic issues (future dates, invalid ranges)
-    - Cross-column consistency
-    - Format violations
-    - Business rule violations
-
-    Philosophy: Flag issues, never delete data.
+    Flags (never deletes) impossible or inconsistent values. Every flagged row
+    index is kept, so all affected rows are routed to the review output.
     """
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):
-        """
-        Initialize the data validator.
-
-        Args:
-            config: Optional configuration overrides
-        """
         self.logger = get_logger()
         self.config = config or {}
         self.issues: List[ValidationIssue] = []
 
-        # Default validation rules (can be overridden via config)
-        self.rules = {
-            # Numeric range rules: column_pattern -> (min, max)
+        # Range rules: a column matches when its name contains the word, e.g.
+        # "age" or "customer_age" (not "page" or "average").
+        self.rules: Dict[str, tuple] = {
             "age": (0, 150),
             "year": (1900, datetime.now().year + 10),
             "month": (1, 12),
@@ -155,9 +146,7 @@ class DataValidator:
             "percentage": (0, 100),
             "percent": (0, 100),
             "pct": (0, 100),
-            "rating": (0, 10),
-            "score": (0, 100),
-            "quantity": (0, None),  # No upper limit, but must be >= 0
+            "quantity": (0, None),
             "qty": (0, None),
             "count": (0, None),
             "price": (0, None),
@@ -165,13 +154,10 @@ class DataValidator:
             "weight": (0, None),
             "height": (0, None),
         }
-
-        # Date pairs for cross-column validation (start_col, end_col)
         self.date_pairs = [
             ("start_date", "end_date"),
             ("start", "end"),
             ("from_date", "to_date"),
-            ("from", "to"),
             ("begin_date", "finish_date"),
             ("created", "updated"),
             ("created_at", "updated_at"),
@@ -179,387 +165,228 @@ class DataValidator:
             ("hire_date", "termination_date"),
             ("order_date", "delivery_date"),
         ]
-
-        # Override with config
         if "rules" in self.config:
-            self.rules.update(self.config["rules"])
+            self.rules.update(
+                {str(k).lower(): tuple(v) for k, v in self.config["rules"].items()}
+            )
         if "date_pairs" in self.config:
-            self.date_pairs.extend(self.config["date_pairs"])
+            self.date_pairs.extend(tuple(pair) for pair in self.config["date_pairs"])
 
     def validate(self, df: pd.DataFrame) -> ValidationResult:
-        """
-        Run all validation checks on the DataFrame.
-
-        Args:
-            df: DataFrame to validate
-
-        Returns:
-            ValidationResult with all issues found
-        """
+        """Run all validation checks on the DataFrame."""
         self.logger.info("[bold cyan]Running data validation checks...[/]")
         self.issues = []
-        validated_columns = list(df.columns)
 
-        # Run all validation checks
         self._validate_numeric_ranges(df)
         self._validate_dates(df)
         self._validate_cross_column_consistency(df)
         self._validate_categorical_consistency(df)
         self._detect_format_issues(df)
 
-        # Summarize issues by type
-        issues_by_type = {}
+        issues_by_type: Dict[str, int] = {}
         for issue in self.issues:
             issues_by_type[issue.issue_type] = (
                 issues_by_type.get(issue.issue_type, 0) + 1
             )
 
         result = ValidationResult(
-            is_valid=len(self.issues) == 0,
+            is_valid=not self.issues,
             total_issues=len(self.issues),
             issues_by_type=issues_by_type,
             issues=self.issues,
-            validated_columns=validated_columns,
+            validated_columns=[str(c) for c in df.columns],
             validation_timestamp=datetime.now().isoformat(),
         )
-
         self.logger.info(f"  Validation complete: {result.total_issues} issues found")
         return result
 
+    def _matching_rule(self, name: Any) -> Optional[tuple]:
+        tokens = _name_tokens(name)
+        joined = "_".join(tokens)
+        for pattern, (min_val, max_val) in self.rules.items():
+            if pattern in tokens or (("_" in pattern) and pattern in joined):
+                return pattern, min_val, max_val
+        return None
+
     def _validate_numeric_ranges(self, df: pd.DataFrame):
-        """
-        Validate numeric columns against expected ranges.
-        Detects impossible values like negative ages, percentages > 100, etc.
-        """
+        """Flag impossible values such as negative ages or months above 12."""
         for col_idx, raw_col in enumerate(df.columns):
-            col_name = str(raw_col)
-            col_lower = col_name.lower()
-            series = next(iter(df.take([col_idx], axis=1).items()))[1]
-
-            # Check if column matches any rule pattern
-            matched_rule = None
-            for pattern, (min_val, max_val) in self.rules.items():
-                if pattern in col_lower:
-                    matched_rule = (pattern, min_val, max_val)
-                    break
-
-            if matched_rule is None:
+            rule = self._matching_rule(raw_col)
+            if rule is None:
                 continue
-
-            pattern, min_val, max_val = matched_rule
-
-            # Only validate numeric columns
-            try:
-                numeric_values = pd.to_numeric(series, errors="coerce")
-                numeric_col = pd.Series(numeric_values, index=series.index)
-            except Exception:
+            series = df.iloc[:, col_idx]
+            if pd.api.types.is_bool_dtype(
+                series
+            ) or pd.api.types.is_datetime64_any_dtype(series):
                 continue
-
-            non_null = pd.Series(numeric_col.dropna(), copy=False)
-            if len(non_null) == 0:
-                continue
-
-            # Check for violations
-            violations = []
-
+            values = pd.to_numeric(series, errors="coerce").astype(float)
+            _pattern, min_val, max_val = rule
+            mask = pd.Series(False, index=series.index)
             if min_val is not None:
-                below_min = non_null[non_null < min_val]
-                if len(below_min) > 0:
-                    violations.extend(below_min.index.tolist())
-
+                mask |= values < min_val
             if max_val is not None:
-                above_max = non_null[non_null > max_val]
-                if len(above_max) > 0:
-                    violations.extend(above_max.index.tolist())
-
-            if violations:
-                # Remove duplicates and limit to first 100
-                violations = list(set(violations))[:100]
-
-                range_str = f"[{min_val or '-∞'}, {max_val or '∞'}]"
-                self.issues.append(
-                    ValidationIssue(
-                        issue_type="range",
-                        column=col_name,
-                        row_indices=violations,
-                        description=f"Found {len(violations)} values outside expected range {range_str}",
-                        severity="warning",
-                        suggested_fix=f"Review values in '{col_name}' for data entry errors",
-                    )
+                mask |= values > max_val
+            mask &= values.notna()
+            if not mask.any():
+                continue
+            col_name = str(raw_col)
+            low = "-∞" if min_val is None else min_val
+            high = "∞" if max_val is None else max_val
+            self.issues.append(
+                ValidationIssue(
+                    issue_type="range",
+                    column=col_name,
+                    row_indices=series.index[mask.to_numpy()].tolist(),
+                    description=f"Found {int(mask.sum())} values outside expected range [{low}, {high}]",
+                    severity="warning",
+                    suggested_fix=f"Review values in '{col_name}' for data entry errors",
                 )
+            )
 
     def _validate_dates(self, df: pd.DataFrame):
-        """
-        Validate date columns for logic issues.
-        Checks for: future dates, impossible dates, date format consistency.
-        """
-        today = datetime.now()
-
-        for col in df.columns:
+        """Flag future dates in birth/creation/order columns and dates before 1900."""
+        for col_idx, col in enumerate(df.columns):
+            series = df.iloc[:, col_idx]
+            if not _is_date_column(col, series):
+                continue
+            dates = _as_datetimes(series)
+            present = dates.notna()
+            if not present.any():
+                continue
             col_name = str(col)
-            col_lower = col_name.lower()
-            series = _select_series(df, col)
 
-            # Detect if this is likely a date column
-            is_date_col = any(pattern in col_lower for pattern in DATE_COLUMN_PATTERNS)
+            if set(_name_tokens(col)) & NO_FUTURE_TOKENS:
+                future = present & (dates > _now_like(dates))
+                if future.any():
+                    self.issues.append(
+                        ValidationIssue(
+                            issue_type="date_logic",
+                            column=col_name,
+                            row_indices=series.index[future.to_numpy()].tolist(),
+                            description=f"Found {int(future.sum())} future dates in '{col_name}' (may be invalid)",
+                            severity="warning",
+                            suggested_fix="Verify future dates are intentional",
+                        )
+                    )
 
-            if not is_date_col:
-                # Check if dtype is datetime
-                if not pd.api.types.is_datetime64_any_dtype(series):
-                    continue
-
-            # Try to parse as datetime
-            try:
-                date_values = pd.to_datetime(series, errors="coerce")
-                date_col = pd.Series(date_values, index=series.index)
-            except Exception:
-                continue
-
-            non_null = cast(pd.Series, pd.Series(date_col.dropna(), copy=False))
-            non_null_count = int(date_col.notna().sum())
-            if non_null_count == 0:
-                continue
-
-            future_issue = _build_future_date_issue(
-                non_null, col_name, col_lower, today
-            )
-            if future_issue is not None:
-                self.issues.append(future_issue)
-
-            # Check for very old dates (before 1900)
-            old_dates = pd.Series(non_null[non_null.dt.year < 1900], copy=False)
-            if len(old_dates) > 0:
+            old = present & (dates.dt.year < 1900)
+            if old.any():
                 self.issues.append(
                     ValidationIssue(
                         issue_type="date_logic",
                         column=col_name,
-                        row_indices=old_dates.index.tolist()[:100],
-                        description=f"Found {len(old_dates)} dates before 1900 in '{col}'",
+                        row_indices=series.index[old.to_numpy()].tolist(),
+                        description=f"Found {int(old.sum())} dates before 1900 in '{col_name}'",
                         severity="info",
                         suggested_fix="Verify historical dates are correct",
                     )
                 )
 
     def _validate_cross_column_consistency(self, df: pd.DataFrame):
-        """
-        Check cross-column consistency:
-        - Start date < End date
-        - Min < Max
-        - Other logical relationships
-        """
-        df_cols_lower = {col.lower(): col for col in df.columns}
+        """Flag rows where a start date is after its end date or min > max."""
+        by_name = {normalize_header(c): c for c in df.columns}
 
-        # Check date pairs
-        for start_pattern, end_pattern in self.date_pairs:
-            start_col = df_cols_lower.get(start_pattern)
-            end_col = df_cols_lower.get(end_pattern)
-
-            if start_col and end_col:
-                try:
-                    start_series = _select_series(df, start_col)
-                    end_series = _select_series(df, end_col)
-                    start_dates = pd.Series(
-                        pd.to_datetime(start_series, errors="coerce"),
-                        index=start_series.index,
-                    )
-                    end_dates = pd.Series(
-                        pd.to_datetime(end_series, errors="coerce"),
-                        index=end_series.index,
-                    )
-
-                    # Find rows where start > end
-                    both_valid = start_dates.notna() & end_dates.notna()
-                    violations = df.index[
-                        both_valid & (start_dates > end_dates)
-                    ].tolist()
-
-                    if violations:
-                        self.issues.append(
-                            ValidationIssue(
-                                issue_type="consistency",
-                                column=f"{start_col} / {end_col}",
-                                row_indices=violations[:100],
-                                description=f"Found {len(violations)} rows where '{start_col}' > '{end_col}'",
-                                severity="warning",
-                                suggested_fix="Review date order - start should be before end",
-                            )
-                        )
-                except Exception:
-                    pass
-
-        # Check min/max pairs
-        for col in df.columns:
-            col_name = str(col)
-            col_lower = col_name.lower()
-            if "min" in col_lower:
-                # Look for corresponding max column
-                max_col_candidates = [
-                    col.replace("min", "max"),
-                    col.replace("Min", "Max"),
-                    col.replace("MIN", "MAX"),
-                ]
-                for max_col in max_col_candidates:
-                    if max_col in df.columns:
-                        try:
-                            min_series = _select_series(df, col)
-                            max_series = _select_series(df, max_col)
-                            min_numeric = pd.to_numeric(min_series, errors="coerce")
-                            max_numeric = pd.to_numeric(max_series, errors="coerce")
-                            min_vals = pd.Series(min_numeric, index=min_series.index)
-                            max_vals = pd.Series(max_numeric, index=max_series.index)
-
-                            both_valid = pd.Series(
-                                pd.notna(min_vals) & pd.notna(max_vals),
-                                index=min_series.index,
-                            )
-                            violations = df.index[
-                                both_valid & (min_vals > max_vals)
-                            ].tolist()
-
-                            if violations:
-                                self.issues.append(
-                                    ValidationIssue(
-                                        issue_type="consistency",
-                                        column=f"{col_name} / {max_col}",
-                                        row_indices=violations[:100],
-                                        description=f"Found {len(violations)} rows where min > max",
-                                        severity="warning",
-                                        suggested_fix="Review min/max values - min should be ≤ max",
-                                    )
-                                )
-                        except Exception:
-                            pass
-                        break
-
-    def _validate_categorical_consistency(self, df: pd.DataFrame):
-        """
-        Check categorical columns for inconsistent values:
-        - Case variations (Male, male, MALE)
-        - Typos in common categories
-        - Unusual frequency distributions
-        """
-        for col in df.columns:
-            series = _select_series(df, col)
-            col_name = str(col)
-            inferred_type = infer_column_type(series)
-
-            if inferred_type != "categorical":
+        for start_name, end_name in self.date_pairs:
+            start_col = by_name.get(normalize_header(start_name))
+            end_col = by_name.get(normalize_header(end_name))
+            if start_col is None or end_col is None:
                 continue
-
-            non_null = series.dropna().astype(str)
-            if len(non_null) == 0:
+            start = _select_series(df, start_col)
+            end = _select_series(df, end_col)
+            if not (
+                _is_date_column(start_col, start) and _is_date_column(end_col, end)
+            ):
                 continue
-
-            # Check for case variations
-            unique_values = non_null.unique()
-            lower_to_original = {}
-            case_variations = {}
-
-            for val in unique_values:
-                lower_val = val.lower().strip()
-                if lower_val in lower_to_original:
-                    if lower_val not in case_variations:
-                        case_variations[lower_val] = [lower_to_original[lower_val]]
-                    case_variations[lower_val].append(val)
-                else:
-                    lower_to_original[lower_val] = val
-
-            if case_variations:
-                variation_examples = list(case_variations.values())[:3]
+            try:
+                start_dates, end_dates = _as_datetimes(start), _as_datetimes(end)
+                bad = (
+                    start_dates.notna() & end_dates.notna() & (start_dates > end_dates)
+                )
+            except TypeError:  # one side timezone-aware, the other naive
+                continue
+            if bad.any():
                 self.issues.append(
                     ValidationIssue(
                         issue_type="consistency",
-                        column=col_name,
-                        row_indices=[],  # Many rows affected
-                        description=f"Found case variations in '{col}': {variation_examples}",
+                        column=f"{start_col} / {end_col}",
+                        row_indices=df.index[bad.to_numpy()].tolist(),
+                        description=f"Found {int(bad.sum())} rows where '{start_col}' > '{end_col}'",
+                        severity="warning",
+                        suggested_fix="Review date order - start should be before end",
+                    )
+                )
+
+        for col in df.columns:
+            tokens = _name_tokens(col)
+            if "min" not in tokens:
+                continue
+            max_name = "_".join("max" if t == "min" else t for t in tokens)
+            max_col = by_name.get(max_name)
+            if max_col is None:
+                continue
+            low = pd.to_numeric(_select_series(df, col), errors="coerce").astype(float)
+            high = pd.to_numeric(_select_series(df, max_col), errors="coerce").astype(
+                float
+            )
+            bad = low.notna() & high.notna() & (low > high)
+            if bad.any():
+                self.issues.append(
+                    ValidationIssue(
+                        issue_type="consistency",
+                        column=f"{col} / {max_col}",
+                        row_indices=df.index[bad.to_numpy()].tolist(),
+                        description=f"Found {int(bad.sum())} rows where min > max",
+                        severity="warning",
+                        suggested_fix="Review min/max values - min should be ≤ max",
+                    )
+                )
+
+    def _validate_categorical_consistency(self, df: pd.DataFrame):
+        """Report case-only variants such as Male / male / MALE (informational)."""
+        for col_idx, col in enumerate(df.columns):
+            series = df.iloc[:, col_idx]
+            if infer_column_type(series) != "categorical":
+                continue
+            variants: Dict[str, List[str]] = {}
+            for value in series.dropna().astype(str).unique():
+                variants.setdefault(value.lower().strip(), []).append(value)
+            examples = [group for group in variants.values() if len(group) > 1]
+            if examples:
+                self.issues.append(
+                    ValidationIssue(
+                        issue_type="consistency",
+                        column=str(col),
+                        row_indices=[],
+                        description=f"Found case variations in '{col}': {examples[:3]}",
                         severity="info",
-                        suggested_fix="Consider standardizing case (e.g., Title Case or lowercase)",
+                        suggested_fix="Consider standardizing case (normalize_case)",
                     )
                 )
 
     def _detect_format_issues(self, df: pd.DataFrame):
-        """
-        Detect format inconsistencies:
-        - Mixed formats in the same column
-        - Non-standard representations
-        """
-        for col in df.columns:
-            col_name = str(col)
-            if df[col].dtype != "object":
+        """Report columns mixing grouped (1,234) and plain (1234) numbers."""
+        for col_idx, col in enumerate(df.columns):
+            series = df.iloc[:, col_idx]
+            if not pd.api.types.is_object_dtype(series.dtype):
                 continue
-
-            non_null = df[col].dropna().astype(str)
-            if len(non_null) < 10:  # Skip very small columns
+            text = series.dropna().astype(str)
+            if len(text) < 10:
                 continue
-
-            # Check for mixed number formats (some with commas, some without)
-            has_commas = non_null.str.contains(
-                r"^\d{1,3}(,\d{3})+(\.\d+)?$", regex=True
+            grouped = text.str.contains(
+                r"^\d{1,3}(?:,\d{3})+(?:\.\d+)?$", regex=True
             ).any()
-            has_plain = non_null.str.contains(r"^\d{4,}$", regex=True).any()
-
-            if has_commas and has_plain:
+            plain = text.str.contains(r"^\d{4,}$", regex=True).any()
+            if grouped and plain:
                 self.issues.append(
                     ValidationIssue(
                         issue_type="format",
-                        column=col_name,
+                        column=str(col),
                         row_indices=[],
-                        description=f"Mixed number formats in '{col_name}' (some with commas, some without)",
+                        description=f"Mixed number formats in '{col}' (some with commas, some without)",
                         severity="info",
                         suggested_fix="Standardize number formatting",
                     )
                 )
-
-    def flag_validation_issues(
-        self,
-        df: pd.DataFrame,
-        result: ValidationResult,
-        flag_column: str = "_validation_issue",
-    ) -> pd.DataFrame:
-        """
-        Add validation flag column to DataFrame.
-
-        Args:
-            df: Original DataFrame
-            result: Validation result
-            flag_column: Name for the flag column
-
-        Returns:
-            DataFrame with validation flag column
-        """
-        df = df.copy()
-        df[flag_column] = False
-
-        # Mark rows with issues
-        for issue in result.issues:
-            if issue.row_indices:
-                valid_indices = [i for i in issue.row_indices if i in df.index]
-                df.loc[valid_indices, flag_column] = True
-
-        flagged_count = df[flag_column].sum()
-        self.logger.info(f"  Flagged {flagged_count} rows with validation issues")
-
-        return df
-
-
-# ============================================================================
-# CONVENIENCE FUNCTION
-# ============================================================================
-def validate_dataset(
-    df: pd.DataFrame, config: Optional[Dict[str, Any]] = None
-) -> ValidationResult:
-    """
-    Convenience function to validate a dataset.
-
-    Args:
-        df: DataFrame to validate
-        config: Optional configuration
-
-    Returns:
-        ValidationResult
-    """
-    validator = DataValidator(config)
-    return validator.validate(df)
 
 
 # ============================================================================

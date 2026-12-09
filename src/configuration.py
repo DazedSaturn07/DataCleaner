@@ -16,7 +16,6 @@ def validate_config(config):
         "apply_validation",
         "generate_report",
         "generate_markdown_report",
-        "generate_md_report",
         "report_formats",
         "remove_outlier_flag",
         "anomaly_contamination",

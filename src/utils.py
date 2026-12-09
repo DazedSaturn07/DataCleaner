@@ -20,13 +20,7 @@ import numpy as np
 import pandas as pd
 from rich.console import Console
 from rich.logging import RichHandler
-from rich.progress import (
-    Progress,
-    SpinnerColumn,
-    TextColumn,
-    BarColumn,
-    TaskProgressColumn,
-)
+from rich.progress import Progress
 
 # Ensure UTF-8 console output on Windows legacy code pages (cp1252), so emitting
 # glyphs like the success checkmark never crashes with UnicodeEncodeError when
@@ -322,12 +316,6 @@ def _trim_trailing_empty_fields(row: List[str]) -> List[str]:
     while trimmed and str(trimmed[-1]).strip() == "":
         trimmed.pop()
     return trimmed
-
-
-def _detect_csv_delimiter(file_path: Union[str, Path], encoding: str) -> str:
-    """Return the most likely CSV delimiter (back-compat wrapper)."""
-    delimiter, _confidence = _detect_csv_delimiter_with_confidence(file_path, encoding)
-    return delimiter
 
 
 def _detect_csv_delimiter_with_confidence(
@@ -775,7 +763,9 @@ def _read_xlsx_with_progress(
         _update_file_progress(
             progress, progress_task_id, total_rows, total_rows, force=True
         )
-        return pd.DataFrame(records, columns=columns)
+        # dtype=object matches the pandas.read_excel path, so a workbook gets the
+        # same cleaned types whether or not a progress bar is shown.
+        return pd.DataFrame(records, columns=columns, dtype=object)
     finally:
         wb.close()
 
@@ -1161,11 +1151,16 @@ def load_dataset(
         if not isinstance(df, pd.DataFrame):
             raise TypeError(f"Expected DataFrame, got {type(df).__name__}")
 
+        # Column labels are always text (Excel headers such as 2024 load as ints).
+        df.columns = [str(name) for name in df.columns]
+
         # Nested Parquet/Feather cells remain one cell as structured JSON text.
         import json
 
         for col_index in range(len(df.columns)):
             series = df.iloc[:, col_index]
+            if not pd.api.types.is_object_dtype(series.dtype):
+                continue
             complex_mask = series.map(
                 lambda v: isinstance(v, (dict, list, tuple, np.ndarray))
             )
@@ -1387,8 +1382,8 @@ def _save_formatted_excel(
                 if col_type == "numeric":
                     cell.alignment = right_alignment
                     # Format numbers with commas
-                    if isinstance(value, (int, float)) and pd.notna(value):
-                        if isinstance(value, float) and value != int(value):
+                    if isinstance(value, (int, float)) and np.isfinite(value):
+                        if isinstance(value, float) and not value.is_integer():
                             cell.number_format = "#,##0.00"
                         else:
                             cell.number_format = "#,##0"
@@ -1478,16 +1473,23 @@ def infer_column_type(series: pd.Series) -> str:
     if pd.api.types.is_datetime64_any_dtype(series):
         return "datetime"
 
-    from .parsing import is_identifier, parse_number, looks_like_date
+    from .parsing import (
+        DATE_NAME_HINTS,
+        is_identifier,
+        looks_like_date,
+        name_has_hint,
+        parse_number,
+    )
 
     if is_identifier(series.name, series):
         return "text"
     sample = non_null.head(1000).astype(str).str.strip()
     if sample.map(lambda v: parse_number(v) is not None).all():
         return "numeric"
-    if sample.map(looks_like_date).mean() >= 0.7 or any(
-        t in str(series.name).lower() for t in ("date", "timestamp", "released")
-    ):
+    # A date-like name lowers the evidence bar; it never decides on its own
+    # (e.g. "candidate" or "update_reason" are not dates).
+    share = sample.map(looks_like_date).mean()
+    if share >= 0.7 or (share >= 0.3 and name_has_hint(series.name, DATE_NAME_HINTS)):
         return "datetime"
     boolean_values = {"true", "false", "yes", "no", "t", "f", "y", "n"}
     if set(sample.str.lower()).issubset(boolean_values):
@@ -1568,41 +1570,25 @@ def get_column_profile(series: pd.Series) -> Dict[str, Any]:
 
 
 # ============================================================================
-# MEMORY UTILITIES
+# POSITIONAL COLUMN ACCESS (safe with duplicate labels and dtype changes)
 # ============================================================================
-def optimize_dtypes(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Optimize DataFrame memory usage by downcasting numeric types.
+def series_at(df: pd.DataFrame, col_idx: int) -> pd.Series:
+    """Return the Series at a column position, even when labels are duplicated."""
+    return df.iloc[:, col_idx]
 
-    Args:
-        df: Input DataFrame
 
-    Returns:
-        Optimized DataFrame
-    """
-    logger = get_logger()
-    initial_memory = df.memory_usage(deep=True).sum() / (1024 * 1024)
-
-    for col in df.columns:
-        col_type = df[col].dtype
-
-        if pd.api.types.is_integer_dtype(col_type):
-            df[col] = pd.to_numeric(df[col], downcast="integer")
-        elif pd.api.types.is_float_dtype(col_type):
-            df[col] = pd.to_numeric(df[col], downcast="float")
-        elif col_type == "object":
-            # Convert low-cardinality strings to category
-            if df[col].nunique() / len(df) < 0.5:
-                df[col] = df[col].astype("category")
-
-    final_memory = df.memory_usage(deep=True).sum() / (1024 * 1024)
-    reduction = (1 - final_memory / initial_memory) * 100 if initial_memory > 0 else 0
-
-    logger.debug(
-        f"Memory optimized: {initial_memory:.2f}MB -> {final_memory:.2f}MB ({reduction:.1f}% reduction)"
-    )
-
-    return df
+def replace_column_at(df: pd.DataFrame, col_idx: int, values: Any) -> pd.DataFrame:
+    """Return a copy of df with one positional column replaced (dtype may change)."""
+    if isinstance(values, pd.Series):
+        column = values if values.index.equals(df.index) else values.reindex(df.index)
+    elif isinstance(values, np.ndarray) and values.dtype == object:
+        # Keep object arrays as object; pandas 3 would otherwise infer "str".
+        column = pd.Series(values, index=df.index, dtype=object)
+    else:
+        column = pd.Series(values, index=df.index)
+    result = df.copy(deep=False)
+    result.isetitem(col_idx, column)
+    return result
 
 
 # ============================================================================
@@ -1637,34 +1623,3 @@ def validate_dataframe(df: pd.DataFrame) -> Dict[str, Any]:
         "memory_mb": round(df.memory_usage(deep=True).sum() / (1024 * 1024), 2),
         "column_types": df.dtypes.value_counts().to_dict(),
     }
-
-
-def create_progress_bar(description: str = "Processing") -> Progress:
-    """Create a rich progress bar with custom styling."""
-    return Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}"),
-        BarColumn(bar_width=40),
-        TaskProgressColumn(),
-        console=console,
-    )
-
-
-# ============================================================================
-# PATH UTILITIES
-# ============================================================================
-def ensure_directories():
-    """Ensure all required directories exist."""
-    directories = [
-        DATA_DIR / "raw",
-        DATA_DIR / "training",
-        DATA_DIR / "synthetic_dirty",
-        DATA_DIR / "clean_reference",
-        MODELS_DIR / "classical",
-        MODELS_DIR / "deep_learning",
-        REPORTS_DIR,
-        LOGS_DIR,
-    ]
-
-    for dir_path in directories:
-        dir_path.mkdir(parents=True, exist_ok=True)

@@ -218,7 +218,7 @@ def test_classical_cleaner_reuses_loaded_strategies(tmp_path, monkeypatch):
     cleaner.models_loaded = True
 
     df = pd.DataFrame({"a": [1.0, None, 3.0, None, 5.0]})
-    cleaner.process(df, score_columns=False, impute_missing=True, detect_outliers=False)
+    cleaner.process(df, impute_missing=True, detect_outliers=False)
 
     # Strategy stayed 'mode' (reused) rather than being recomputed to mean/median
     assert cleaner.smart_imputer.strategies["a"] == "mode"

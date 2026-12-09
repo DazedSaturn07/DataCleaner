@@ -4,10 +4,8 @@ import numpy as np
 from pathlib import Path
 import tempfile
 import shutil
-import openpyxl
 import json
 from src.cleaner import HybridCleaner
-from src.utils import save_dataset
 
 
 class TestSaaSUpgrade(unittest.TestCase):
@@ -20,24 +18,6 @@ class TestSaaSUpgrade(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.test_dir)
-
-    def test_excel_no_header_dropdown(self):
-        """Verify Excel output doesn't have auto-filters by default."""
-        df = pd.DataFrame({"A": [1, 2, 3], "B": ["x", "y", "z"]})
-        excel_path = self.output_dir / "test_filters.xlsx"
-        # Using utils.save_dataset which we updated
-        save_dataset(
-            df,
-            self.output_dir / "test_filters",
-            include_excel=True,
-            excel_enable_filters=False,
-        )
-
-        wb = openpyxl.load_workbook(excel_path)
-        ws = wb.active
-        self.assertIsNone(
-            ws.auto_filter.ref, "Excel auto-filter should be None by default"
-        )
 
     def test_salary_word_numbers_converted(self):
         """Verify word-based numbers are converted."""
