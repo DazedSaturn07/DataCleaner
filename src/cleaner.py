@@ -27,7 +27,7 @@ from .validator import (
 )
 from .reporter import ReportGenerator
 from .export_manager import ExportManager
-from .parsing import schema_fingerprint, normalize_header, unique_headers
+from .parsing import parse_date, schema_fingerprint, normalize_header, unique_headers
 from .configuration import validate_config
 
 
@@ -69,6 +69,7 @@ class CleaningResult:
     accepted_rows: int = 0
     review_rows: int = 0
     columns_added: int = 0
+    audit_json_path: Optional[Path] = None
 
 
 # ============================================================================
@@ -283,8 +284,15 @@ class HybridCleaner:
                     report_formats=self.report_formats,
                     load_diagnostics=self.load_diagnostics,
                     pipeline_safety=self.pipeline_safety,
+                    export_files={
+                        key: path
+                        for key, path in export_results.items()
+                        if isinstance(path, Path)
+                    },
+                    review_reasons=self.export_manager.review_reasons,
                 )
 
+            audit_json = self.output_dir / f"{final_output_name}_report.json"
             result = CleaningResult(
                 success=True,
                 original_file=str(input_file),
@@ -295,6 +303,7 @@ class HybridCleaner:
                 review_csv_path=export_results.get("review_csv"),
                 review_excel_path=export_results.get("review_excel"),
                 report_path=report_path,
+                audit_json_path=audit_json if audit_json.is_file() else None,
                 original_profile=original_profile,
                 cleaned_profile=cleaned_profile,
                 total_actions=len(self.all_actions),
@@ -559,31 +568,84 @@ class HybridCleaner:
                 raise ValueError("Configured sort columns are absent")
             df = df.sort_values(sort_by, kind="stable", na_position="last")
         for col in self.config.get("derive_date_parts", []):
-            if col not in df.columns or not pd.api.types.is_datetime64_any_dtype(
-                df[col]
-            ):
+            if col not in df.columns:
+                raise ValueError(
+                    f"Date parts require a fully parsed datetime column: {col}"
+                )
+            parsed = df[col].map(parse_date)
+            if parsed.notna().sum() != df[col].notna().sum():
                 raise ValueError(
                     f"Date parts require a fully parsed datetime column: {col}"
                 )
             names = [
                 col + "_date",
-                col + "_time",
                 col + "_year",
                 col + "_month",
                 col + "_day",
             ]
             if set(names) & set(df.columns):
                 raise ValueError("Derived date columns would overwrite source columns")
-            df[names[0]] = df[col].dt.strftime("%Y-%m-%d")
-            df[names[1]] = df[col].dt.strftime("%H:%M:%S")
-            df[names[2]] = df[col].dt.year.astype("Int64")
-            df[names[3]] = df[col].dt.month.astype("Int64")
-            df[names[4]] = df[col].dt.day.astype("Int64")
+            df[names[0]] = parsed.map(
+                lambda value: value.date() if pd.notna(value) else None
+            )
+            for name, part in zip(names[1:], ("year", "month", "day")):
+                df[name] = parsed.map(
+                    lambda value: getattr(value, part) if pd.notna(value) else None
+                ).astype("Int64")
+
+        if self.apply_rules:
+            df = self._split_timestamps(df)
 
         # Profile cleaned data
         cleaned_profile = self.profiler.profile(df, f"{filename}_cleaned")
 
         return df, original_profile, cleaned_profile
+
+    def _split_timestamps(self, df):
+        """Export clock times after model matching and validation, preserving offsets."""
+        time_columns = []
+        for column in list(df.columns):
+            series = df[column]
+            if not (
+                pd.api.types.is_object_dtype(series)
+                or pd.api.types.is_datetime64_any_dtype(series)
+            ):
+                continue
+            timed = series.map(
+                lambda value: isinstance(value, datetime) and pd.notna(value)
+            )
+            if not timed.any():
+                continue
+            clock = column + "_time"
+            suffix = 2
+            while clock in df.columns:
+                clock = f"{column}_time_{suffix}"
+                suffix += 1
+            # Object storage keeps valid dates typed while retaining invalid source text.
+            dates = series.astype(object).copy()
+            dates.loc[timed] = series.loc[timed].map(datetime.date)
+            times = pd.Series(None, index=series.index, dtype=object)
+            times.loc[timed] = series.loc[timed].map(
+                lambda value: (
+                    value.isoformat().split("T", 1)[1]
+                    if value.tzinfo is not None
+                    else value.time()
+                )
+            )
+            df[column] = dates
+            df.insert(df.columns.get_loc(column) + 1, clock, times)
+            time_columns.append(clock)
+            self.all_actions.append(
+                CleaningAction(
+                    operation_id="split_timestamp",
+                    category="date_cleaning",
+                    column=column,
+                    description=f"Separated source clock times into '{clock}'",
+                    rows_affected=int(timed.sum()),
+                )
+            )
+        df.attrs["cleaniq_time_columns"] = time_columns
+        return df
 
     def _summarize_actions(self) -> Dict[str, int]:
         """Summarize actions by type."""

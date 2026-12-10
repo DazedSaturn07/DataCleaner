@@ -1,6 +1,8 @@
 """Export the complete table and a reviewable partition for Power BI preparation."""
 
 import json
+from collections import Counter
+from datetime import time
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +31,7 @@ class ExportManager:
             raise ValueError(f"Required columns are absent: {sorted(missing)}")
         # Work by position so repeated source indexes cannot multiply exported rows.
         table = df.reset_index(drop=True)
+        time_columns = set(df.attrs.get("cleaniq_time_columns", []))
         reasons = [[] for _ in range(len(table))]
 
         def mark(mask, reason):
@@ -45,6 +48,7 @@ class ExportManager:
             target = spec.get("type", classify_majority_type(series)["target_type"])
             if col in required or (
                 self.config.get("strict_remove_unresolved_null_rows", True)
+                and col not in time_columns
                 and target not in {"free_text", "unknown"}
             ):
                 mark(series.isna(), f"{col}: unresolved_null")
@@ -116,6 +120,11 @@ class ExportManager:
         review_mask = pd.Series([bool(items) for items in reasons], index=table.index)
         strict = table.loc[~review_mask].copy()
         review = table.loc[review_mask].copy()
+        self.review_reasons = dict(
+            Counter(
+                reason for row in reasons for reason in dict.fromkeys(row)
+            ).most_common()
+        )
         if self.config.get("add_review_metadata", True):
             for name, values in (
                 ("cleaniq_review_status", "review_required"),
@@ -147,13 +156,15 @@ class ExportManager:
             }
             if any(path.exists() for path in paths.values()):
                 raise ValueError("Output files already exist")
-            manifest = json.loads(results["manifest"].read_text(encoding="utf-8"))
-            manifest["files"] = {
-                key: str(path) for key, path in paths.items() if key != "manifest"
-            }
-            results["manifest"].write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            if "manifest" in results:
+                manifest_path = results["manifest"]
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["files"] = {
+                    key: str(path) for key, path in paths.items() if key != "manifest"
+                }
+                manifest_path.write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
             try:
                 for key, path in paths.items():
                     results[key].replace(path)
@@ -174,7 +185,7 @@ class ExportManager:
         options = {
             "include_csv": include_csv,
             "include_excel": include_excel,
-            "excel_enable_filters": self.config.get("excel_enable_filters", True),
+            "excel_enable_filters": self.config.get("excel_enable_filters", False),
         }
         strict, review = self.generate_dual_outputs(df)
         results = {"strict_row_count": len(strict), "review_row_count": len(review)}
@@ -187,6 +198,8 @@ class ExportManager:
             results["review_csv"], results["review_excel"] = save_dataset(
                 review, output_base.with_name(output_base.name + "_review"), **options
             )
+        if not self.config.get("include_powerbi_manifest", True):
+            return results
         manifest = {
             "rows": len(df),
             "accepted_rows": len(strict),
@@ -215,13 +228,20 @@ class ExportManager:
                 "email": "Text",
                 "numeric": "Decimal Number",
                 "integer": "Whole Number",
-                "date": "Date/Time",
+                "date": "Date",
                 "time": "Time",
                 "datetime": "Date/Time",
                 "boolean": "True/False",
             }.get(target, "Text")
             if pd.api.types.is_integer_dtype(series) and target not in {"id", "phone"}:
                 suggested = "Whole Number"
+            elif col in df.attrs.get("cleaniq_time_columns", []):
+                # A zoned time must stay text so Power Query keeps the offset.
+                suggested = (
+                    "Time"
+                    if all(isinstance(value, time) for value in series.dropna())
+                    else "Text"
+                )
             manifest["columns"].append(
                 {
                     "name": str(col),

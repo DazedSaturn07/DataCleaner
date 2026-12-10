@@ -43,6 +43,10 @@ _DATE_SHAPE = re.compile(
     re.IGNORECASE,
 )
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_CLOCK = re.compile(
+    r"(?:[Tt]\d{2}(?=[:+\-Zz\d]|$)|\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*[ap]m\b)",
+    re.IGNORECASE,
+)
 _NUMBER_TOKEN = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
@@ -142,6 +146,13 @@ def looks_like_date(value):
     if isinstance(value, (pd.Timestamp, datetime, date)):
         return True
     return bool(_DATE_SHAPE.search(str(value).strip()))
+
+
+def has_explicit_time(value):
+    """Check the source before parsing can supply an implicit midnight."""
+    return isinstance(value, datetime) or (
+        isinstance(value, str) and bool(_CLOCK.search(value))
+    )
 
 
 def date_share(series, sample_size=1000):

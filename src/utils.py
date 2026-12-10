@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 import chardet
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from datetime import datetime
+from datetime import date, datetime, time
 from typing import Optional, Union, Tuple, Dict, Any, Literal, List, Set
 
 import numpy as np
@@ -712,6 +712,7 @@ def _read_xlsx_with_progress(
 ) -> pd.DataFrame:
     """Stream an .xlsx sheet while updating row-based file progress."""
     from openpyxl import load_workbook
+    from openpyxl.styles.numbers import is_datetime
 
     wb = load_workbook(file_path, read_only=True, data_only=True)
     try:
@@ -731,7 +732,7 @@ def _read_xlsx_with_progress(
             progress, progress_task_id, progress_description, total_rows
         )
 
-        rows_iter = ws.iter_rows(values_only=True)
+        rows_iter = ws.iter_rows()
         header = next(rows_iter, None)
         if header is None:
             _update_file_progress(
@@ -740,8 +741,8 @@ def _read_xlsx_with_progress(
             return pd.DataFrame()
 
         columns = [
-            str(value) if value is not None else f"Unnamed_{idx}"
-            for idx, value in enumerate(header)
+            str(cell.value) if cell.value is not None else f"Unnamed_{idx}"
+            for idx, cell in enumerate(header)
         ]
 
         records = []
@@ -752,7 +753,16 @@ def _read_xlsx_with_progress(
             if max_rows is not None and loaded_rows >= max_rows:
                 break
 
-            records.append(row)
+            records.append(
+                tuple(
+                    cell.value.date()
+                    if isinstance(cell.value, datetime)
+                    and is_datetime(cell.number_format) == "date"
+                    and cell.value.time() == time()
+                    else cell.value
+                    for cell in row
+                )
+            )
             loaded_rows += 1
 
             if show_progress and loaded_rows % refresh_every == 0:
@@ -1052,7 +1062,7 @@ def load_dataset(
                 from typing import cast as _cast
 
                 # Use nrows if supported and max_rows is set
-                if extension == ".xlsx" and use_file_progress and max_rows != 0:
+                if extension == ".xlsx" and max_rows != 0:
                     df = _read_xlsx_with_progress(
                         file_path,
                         sheet_name,
@@ -1334,33 +1344,19 @@ def _save_formatted_excel(
     right_alignment = Alignment(horizontal="right", vertical="center")
     center_alignment = Alignment(horizontal="center", vertical="center")
 
-    # Determine column types for formatting
-    col_types = {}
-    for col_idx, col_name in enumerate(df.columns):
-        dtype = df.iloc[:, col_idx].dtype
-        if pd.api.types.is_numeric_dtype(dtype):
-            col_types[col_idx] = "numeric"
-        elif pd.api.types.is_datetime64_any_dtype(dtype):
-            col_types[col_idx] = "datetime"
-        else:
-            col_types[col_idx] = "text"
-
     excel_df = df.astype(object).where(pd.notna(df), None)
-    for col_idx in range(len(df.columns)):
-        excel_df.iloc[:, col_idx] = excel_df.iloc[:, col_idx].map(
-            lambda value: (
-                value.isoformat()
-                if isinstance(value, pd.Timestamp) and value.tzinfo is not None
-                else value
-            )
-        )
-
-    # Write data
+    max_width = 60
+    widths = [8] * len(df.columns)
+    ws.sheet_format.defaultRowHeight = 18
+    wrap_alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
     for r_idx, row in enumerate(
         dataframe_to_rows(excel_df, index=False, header=True), 1
     ):
+        row_lines = 1
         for c_idx, value in enumerate(row, 1):
-            if (
+            if isinstance(value, (datetime, time)) and value.tzinfo is not None:
+                value = value.isoformat()
+            elif (
                 isinstance(value, int)
                 and not isinstance(value, bool)
                 and len(str(abs(value))) > 15
@@ -1371,60 +1367,60 @@ def _save_formatted_excel(
                 cell.data_type = "s"  # Source text must never become an Excel formula.
             cell.border = thin_border
             cell.font = data_font
-
-            if r_idx == 1:  # Header row
+            display = "" if value is None else str(value)
+            if r_idx == 1:
                 cell.font = header_font
                 cell.alignment = header_alignment
+            elif isinstance(value, bool):
+                cell.alignment = center_alignment
+                display = str(value).upper()
+            elif isinstance(value, int):
+                cell.alignment = right_alignment
+                cell.number_format = "#,##0"
+                display = f"{value:,}"
+            elif isinstance(value, float) and np.isfinite(value):
+                cell.alignment = right_alignment
+                if value.is_integer():
+                    cell.number_format = "#,##0"
+                    display = f"{value:,.0f}"
+                elif 0.01 <= abs(value) < 1e12:
+                    cell.number_format = "#,##0.00#############"
+                    display = f"{value:,}"
+            elif isinstance(value, datetime):
+                cell.alignment = center_alignment
+                cell.number_format = (
+                    "yyyy-mm-dd hh:mm:ss.000"
+                    if value.microsecond
+                    else "yyyy-mm-dd hh:mm:ss"
+                )
+                display = value.isoformat(sep=" ")
+            elif isinstance(value, date):
+                cell.alignment = center_alignment
+                cell.number_format = "yyyy-mm-dd"
+            elif isinstance(value, time):
+                cell.alignment = center_alignment
+                cell.number_format = "hh:mm:ss.000" if value.microsecond else "hh:mm:ss"
             else:
-                # Apply formatting based on column type
-                col_type = col_types.get(c_idx - 1, "text")
+                cell.alignment = left_alignment
 
-                if col_type == "numeric":
-                    cell.alignment = right_alignment
-                    # Format numbers with commas
-                    if isinstance(value, (int, float)) and np.isfinite(value):
-                        if isinstance(value, float) and not value.is_integer():
-                            cell.number_format = "#,##0.00"
-                        else:
-                            cell.number_format = "#,##0"
-                elif col_type == "datetime":
-                    cell.alignment = center_alignment
-                    cell.number_format = "YYYY-MM-DD"
-                else:
-                    cell.alignment = left_alignment
-                    # Wrap text if content is long
-                    if isinstance(value, str) and len(value) > 50:
-                        cell.alignment = Alignment(
-                            horizontal="left", vertical="center", wrap_text=True
-                        )
+            padding = 5 if r_idx == 1 and enable_filters else 3
+            lines = display.splitlines() or [""]
+            length = max(map(len, lines))
+            widths[c_idx - 1] = max(widths[c_idx - 1], min(length + padding, max_width))
+            if isinstance(value, str) and (
+                length + padding > max_width or len(lines) > 1
+            ):
+                cell.alignment = header_alignment if r_idx == 1 else wrap_alignment
+                capacity = max(1, widths[c_idx - 1] - padding)
+                wrapped = sum(
+                    max(1, (len(line) + capacity - 1) // capacity) for line in lines
+                )
+                row_lines = max(row_lines, wrapped)
+        if r_idx == 1 or row_lines > 1:
+            ws.row_dimensions[r_idx].height = min(409, row_lines * 16 + 6)
 
-    # Auto-fit column widths (Alt+H+O+I equivalent)
-    for col_idx, column in enumerate(df.columns, 1):
-        max_length = len(str(column)) + 2  # Header with padding
-
-        # Sample rows to determine width
-        for row_idx in range(min(200, len(excel_df))):
-            cell_value = excel_df.iloc[row_idx, col_idx - 1]
-            if cell_value is not None and pd.notna(cell_value):
-                # For numbers, account for formatting
-                if isinstance(cell_value, float):
-                    cell_len = len(f"{cell_value:,.2f}")
-                elif isinstance(cell_value, int):
-                    cell_len = len(f"{cell_value:,}")
-                else:
-                    cell_len = len(str(cell_value))
-                max_length = max(max_length, min(cell_len, 60))
-
-        # Set column width with reasonable bounds
-        adjusted_width = max(8, min(max_length + 2, 60))
-        ws.column_dimensions[get_column_letter(col_idx)].width = adjusted_width
-
-    # Auto-fit row heights (Alt+H+O+A equivalent)
-    ws.row_dimensions[1].height = 22  # Header row
-
-    # Set default row height for data rows
-    for row_idx in range(2, min(len(df) + 2, 10000)):
-        ws.row_dimensions[row_idx].height = 18
+    for col_idx, width in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
 
     # Freeze header row (View > Freeze Panes > Freeze Top Row)
     ws.freeze_panes = "A2"

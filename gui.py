@@ -326,8 +326,12 @@ class CleanIqApp(TkinterDnD.Tk):
         self.label(panel, "Output formats", 12).pack(anchor="w", padx=12)
         self.csv = ctk.BooleanVar(value=True)
         self.excel = ctk.BooleanVar(value=False)
-        self.partitions = ctk.BooleanVar(value=True)
-        self.report = ctk.BooleanVar(value=True)
+        self.partitions = ctk.BooleanVar(value=False)
+        self.html_report = ctk.BooleanVar(value=False)
+        self.json_report = ctk.BooleanVar(value=False)
+        self.powerbi_manifest = ctk.BooleanVar(value=False)
+        self.excel_filters = ctk.BooleanVar(value=False)
+        self.sales_totals = ctk.BooleanVar(value=False)
         self.deduplicate = ctk.BooleanVar(value=False)
         self.ml = ctk.BooleanVar(value=False)
         self.dl = ctk.BooleanVar(value=False)
@@ -336,7 +340,10 @@ class CleanIqApp(TkinterDnD.Tk):
             ("CSV · Power BI import", self.csv),
             ("Formatted Excel workbook", self.excel),
             ("Accepted + review partitions", self.partitions),
-            ("HTML + JSON audit reports", self.report),
+            ("HTML cleaning report", self.html_report),
+            ("JSON audit report", self.json_report),
+            ("Power BI import manifest", self.powerbi_manifest),
+            ("Excel header filters", self.excel_filters),
         ):
             ctk.CTkCheckBox(
                 panel,
@@ -387,6 +394,7 @@ class CleanIqApp(TkinterDnD.Tk):
         )
         for text, var in (
             ("Remove exact duplicate rows", self.deduplicate),
+            ("Calculate missing sales totals", self.sales_totals),
             ("Statistical outlier detection", self.ml),
             ("Fill missing values with estimates", self.impute),
             ("Use trained anomaly model", self.dl),
@@ -402,7 +410,7 @@ class CleanIqApp(TkinterDnD.Tk):
             ).pack(anchor="w", padx=12, pady=6)
         self.label(
             panel,
-            "Missing values stay visible by default.\nAnomaly models require separate training.",
+            "Sales totals use quantity × unit price.\nEnable only when that rule applies.",
             10,
             C["muted"],
             justify="left",
@@ -477,18 +485,27 @@ class CleanIqApp(TkinterDnD.Tk):
 
     def config_snapshot(self):
         config = copy.deepcopy(self.schema_config)
+        report_formats = [
+            fmt
+            for fmt, option in (("html", self.html_report), ("json", self.json_report))
+            if option.get()
+        ]
         config.update(
             apply_ml=self.ml.get() or self.impute.get(),
             apply_dl=self.dl.get(),
             impute_missing=self.impute.get(),
-            generate_report=self.report.get(),
-            report_formats=["html", "json"],
+            generate_report=bool(report_formats),
+            generate_markdown_report=False,
+            report_formats=report_formats,
         )
         config.setdefault("rules", {})["remove_duplicates"] = self.deduplicate.get()
+        config["rules"]["derive_sales_totals"] = self.sales_totals.get()
         config.setdefault("export", {}).update(
             export_mode="both" if self.partitions.get() else "single",
             include_csv=self.csv.get(),
             include_excel=self.excel.get(),
+            excel_enable_filters=self.excel.get() and self.excel_filters.get(),
+            include_powerbi_manifest=self.powerbi_manifest.get(),
         )
         sheet = self.sheet.get().strip()
         config.setdefault("load", {})["sheet_name"] = (
@@ -653,7 +670,8 @@ class CleanIqApp(TkinterDnD.Tk):
             ("Accepted Excel", "strict_excel_path"),
             ("Review CSV", "review_csv_path"),
             ("Review Excel", "review_excel_path"),
-            ("Audit report", "report_path"),
+            ("HTML cleaning report", "report_path"),
+            ("JSON audit report", "audit_json_path"),
             ("Power BI import manifest", "powerbi_manifest_path"),
         ):
             path = getattr(entry.result, attr)

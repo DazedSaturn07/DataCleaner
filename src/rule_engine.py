@@ -7,12 +7,14 @@ import csv
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 
 from .parsing import (
+    has_explicit_time,
     is_identifier,
     normalize_header,
     parse_date,
@@ -263,6 +265,8 @@ class RuleEngine:
 
         # PHASE 6: headers
         cleaned = self._clean_column_names(cleaned)
+        if self.config.get("derive_sales_totals", False):
+            cleaned = self._derive_sales_totals(cleaned)
 
         result = RuleEngineResult(
             cleaned_df=cleaned,
@@ -903,9 +907,13 @@ class RuleEngine:
             if not valid.any():
                 continue
             invalid = series.notna() & ~valid
+            updated = series.astype(object).copy()
+            timed = valid & series.map(has_explicit_time)
+            updated.loc[valid & ~timed] = parsed.loc[valid & ~timed].map(
+                lambda value: value.date()
+            )
+            updated.loc[timed] = parsed.loc[timed]
             if invalid.any():
-                updated = series.astype(object).copy()
-                updated[valid] = parsed[valid].map(lambda v: v.isoformat())
                 self._record_action(
                     "date_review",
                     col,
@@ -913,14 +921,6 @@ class RuleEngine:
                     rows_affected=int(invalid.sum()),
                     was_applied=False,
                 )
-            else:
-                try:
-                    updated = pd.to_datetime(parsed, errors="raise")
-                except (ValueError, TypeError):
-                    # Mixed timezone offsets: keep ISO text with each offset.
-                    updated = parsed.map(
-                        lambda v: v.isoformat() if pd.notna(v) else None
-                    )
             result = _replace_column_at(result, i, updated)
             self._record_action(
                 "standardize_dates",
@@ -1002,15 +1002,77 @@ class RuleEngine:
                     description=f"Converted complete numeric tokens in '{col}' without dropping values",
                     rows_affected=len(non_null),
                 )
-            elif target in {"numeric", "integer"}:
+            elif target in {"numeric", "integer"} or (
+                target is None
+                and classify_majority_type(series)["target_type"] == "numeric"
+            ):
+                valid = numbers.notna()
+                if target == "integer":
+                    valid &= numbers.mod(1).eq(0)
+                if valid.any():
+                    updated = series.astype(object).copy()
+                    updated.loc[valid] = numbers.loc[valid]
+                    result = _replace_column_at(result, i, updated)
+                    self._record_action(
+                        "coerce_numeric",
+                        col,
+                        description=f"Converted {int(valid.sum())} valid numbers in '{col}'",
+                        rows_affected=int(valid.sum()),
+                    )
                 self._record_action(
                     "numeric_review",
                     col,
                     description=f"Retained mixed or invalid numeric values in '{col}' for review",
-                    rows_affected=int((series.notna() & numbers.isna()).sum()),
+                    rows_affected=int((series.notna() & ~valid).sum()),
                     was_applied=False,
                 )
         return result
+
+    def _derive_sales_totals(self, df):
+        columns = ["quantity", "price_per_unit", "total_spent"]
+        if not set(columns).issubset(df.columns):
+            return df
+        recovered = df["total_spent"].astype(object).copy()
+        declared = [self._column_spec(col) for col in columns]
+
+        def number(value, spec):
+            return parse_number(
+                value,
+                spec.get(
+                    "decimal_separator", self.config.get("decimal_separator", ".")
+                ),
+                spec.get(
+                    "thousands_separator", self.config.get("thousands_separator", ",")
+                ),
+            )
+
+        # The rule is opt-in. Only blanks and known missing-value tokens qualify.
+        for pos, (quantity, price, total) in enumerate(
+            df[columns].itertuples(index=False, name=None)
+        ):
+            if not (
+                pd.isna(total) or str(total).strip().upper() in {"ERROR", "UNKNOWN"}
+            ):
+                continue
+            qty = number(quantity, declared[0])
+            unit = number(price, declared[1])
+            if qty is None or unit is None:
+                continue
+            calculated = Decimal(str(qty)) * Decimal(str(unit))
+            value = parse_number(str(calculated))
+            if value is None:
+                continue
+            recovered.iloc[pos] = value
+            self._record_action(
+                "derive_sales_total",
+                "total_spent",
+                "Calculated total spent from quantity × unit price",
+                rows_affected=1,
+                row_index=pos,
+                old_value=None if pd.isna(total) else total,
+                new_value=value,
+            )
+        return _replace_column_at(df, df.columns.get_loc("total_spent"), recovered)
 
     def _clean_column_names(self, df: pd.DataFrame) -> pd.DataFrame:
         """Normalize headers to unique lower-case Unicode names."""

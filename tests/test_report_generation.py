@@ -75,6 +75,7 @@ def test_cleaner_respects_selected_report_and_output_formats():
                     "export_mode": "single",
                     "include_csv": True,
                     "include_excel": False,
+                    "include_powerbi_manifest": False,
                 },
             },
         )
@@ -87,11 +88,10 @@ def test_cleaner_respects_selected_report_and_output_formats():
         assert result.cleaned_excel_path is None
         assert result.report_path is not None
         assert result.markdown_report_path is None
-        assert "dirty_cleaned.csv" in output_files
-        assert "dirty_cleaned_report.html" in output_files
-        assert "dirty_cleaned.xlsx" not in output_files
-        assert "dirty_cleaned_report.txt" not in output_files
-        assert "dirty_cleaned_report.json" not in output_files
-        assert "dirty_cleaned_report.md" not in output_files
+        assert output_files == {"dirty_cleaned.csv", "dirty_cleaned_report.html"}
+        report = result.report_path.read_text(encoding="utf-8")
+        assert "Passed configured checks" in report
+        assert 'href="dirty_cleaned.csv"' in report
+        assert "Power BI manifest" not in report
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

@@ -61,6 +61,13 @@ _OPERATIONS = [
         "normalize_currency", "Normalize Currency", "numeric_cleaning", "medium", True
     ),
     PreprocessingOperation(
+        "derive_sales_total",
+        "Calculate Sales Total",
+        "numeric_cleaning",
+        "medium",
+        True,
+    ),
+    PreprocessingOperation(
         "normalize_percentages",
         "Normalize Percentages",
         "numeric_cleaning",
