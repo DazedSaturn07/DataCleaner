@@ -66,13 +66,15 @@ class FileCard(ctk.CTkFrame):
         self.entry = entry
         self.app = app
         self.columnconfigure(0, weight=1)
-        ctk.CTkLabel(
+        name = ctk.CTkLabel(
             self,
             text=entry.path.name,
             font=("Segoe UI", 14, "bold"),
             text_color=C["text"],
             anchor="w",
-        ).grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 0))
+        )
+        name.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 0))
+        name.bind("<Button-1>", lambda _: app.select(entry))
         self.detail = ctk.CTkLabel(
             self,
             text=f"{entry.path.suffix.upper().lstrip('.')}  /  {entry.path.stat().st_size / 1024**2:.2f} MB",
@@ -94,6 +96,15 @@ class FileCard(ctk.CTkFrame):
             command=lambda: app.preview(entry),
         )
         self.action.grid(row=1, column=1, padx=12)
+        self.select_button = ctk.CTkButton(
+            self,
+            text="Select",
+            width=76,
+            height=28,
+            fg_color=C["border"],
+            command=lambda: app.select(entry),
+        )
+        self.select_button.grid(row=1, column=2, padx=(0, 10), pady=(0, 5))
         self.remove = ctk.CTkButton(
             self,
             text="×",
@@ -117,6 +128,12 @@ class FileCard(ctk.CTkFrame):
 
     def refresh(self):
         entry = self.entry
+        selected = self.app.selected_entry is entry
+        self.configure(border_color=C["accent"] if selected else C["border"])
+        self.select_button.configure(
+            text="Selected" if selected else "Select",
+            state="disabled" if self.app.running else "normal",
+        )
         color = (
             C["error"]
             if entry.status == "Failed"
@@ -131,21 +148,24 @@ class FileCard(ctk.CTkFrame):
         if entry.status == "Preparing":
             self.bar.start()
             self.detail.configure(
-                text="Profiling, formatting and checking the dataset…"
+                text="Profiling, formatting and checking the dataset…",
+                text_color=C["muted"],
             )
             self.action.configure(state="disabled")
-        else:
-            self.bar.stop()
-            self.bar.set(1 if entry.result else 0)
-            self.action.configure(state="normal")
+            return
+        self.bar.stop()
+        self.bar.set(1 if entry.result else 0)
+        self.action.configure(state="normal")
         if entry.result:
-            self.detail.configure(
-                text=f"{entry.result.accepted_rows:,} accepted  /  {entry.result.review_rows:,} for review  /  {entry.result.processing_time_seconds:.1f}s"
-            )
+            result = entry.result
+            detail = f"{result.accepted_rows:,} accepted  /  {result.review_rows:,} for review"
+            if result.excluded_rows:
+                detail += f"  /  {result.excluded_rows:,} excluded"
+            self.detail.configure(text=detail, text_color=C["muted"])
             self.action.configure(
                 text="Outputs", command=lambda: self.app.show_outputs(entry)
             )
-        elif entry.error:
+        if entry.error:
             self.detail.configure(text=entry.error[:110], text_color=C["error"])
 
 
@@ -171,6 +191,7 @@ class CleanIqApp(TkinterDnD.Tk):
         self.minsize(960, 700)
         self.configure(bg=C["bg"])
         self.entries = []
+        self.selected_entry = None
         self.cards = {}
         self.events = queue.Queue()
         self.running = False
@@ -274,6 +295,15 @@ class CleanIqApp(TkinterDnD.Tk):
         self.button(
             titlebar, "Clear finished", self.clear_finished, width=106, height=28
         ).pack(side="right")
+        self.clear_selection_button = self.button(
+            titlebar,
+            "Clear selection",
+            lambda: self.select(None),
+            width=112,
+            height=28,
+            state="disabled",
+        )
+        self.clear_selection_button.pack(side="right", padx=6)
         self.listing = ctk.CTkScrollableFrame(listing, fg_color="transparent")
         self.listing.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 8))
         self.listing.columnconfigure(0, weight=1)
@@ -415,6 +445,44 @@ class CleanIqApp(TkinterDnD.Tk):
             C["muted"],
             justify="left",
         ).pack(anchor="w", padx=12, pady=(5, 16))
+        self.exclude_rows = ctk.BooleanVar(value=False)
+        self.exclude_min_fields = ctk.StringVar(value="1")
+        self.exclude_columns = ctk.StringVar()
+        ctk.CTkCheckBox(
+            panel,
+            text="Exclude rows with data issues",
+            variable=self.exclude_rows,
+            command=self.update_exclusion_controls,
+        ).pack(anchor="w", padx=12, pady=(0, 8))
+        self.exclusion_controls = ctk.CTkFrame(panel, fg_color="transparent")
+        self.label(self.exclusion_controls, "Minimum problem fields per row", 11).pack(
+            anchor="w"
+        )
+        ctk.CTkEntry(
+            self.exclusion_controls, textvariable=self.exclude_min_fields, width=65
+        ).pack(anchor="w", pady=(2, 6))
+        self.label(
+            self.exclusion_controls, "Columns to check · blank checks all", 11
+        ).pack(anchor="w")
+        ctk.CTkEntry(
+            self.exclusion_controls,
+            textvariable=self.exclude_columns,
+            width=235,
+            placeholder_text="Transaction Date, Payment Method",
+        ).pack(anchor="w", pady=(2, 6))
+        self.label(
+            self.exclusion_controls,
+            "Checks remaining blanks, error markers,\nand invalid values. Excluded rows stay\nin the review export when selected.",
+            10,
+            C["muted"],
+            justify="left",
+        ).pack(anchor="w")
+
+    def update_exclusion_controls(self):
+        if self.exclude_rows.get():
+            self.exclusion_controls.pack(anchor="w", padx=12, pady=(0, 12))
+        else:
+            self.exclusion_controls.pack_forget()
 
     def add_files(self, paths):
         if self.running:
@@ -436,6 +504,24 @@ class CleanIqApp(TkinterDnD.Tk):
         if not self.entries:
             self.empty.grid(row=0, column=0, pady=50)
         self.queue_label.configure(text=f"FILE QUEUE · {len(self.entries)}")
+        self.update_selection_controls()
+
+    def select(self, entry):
+        if self.running:
+            return
+        self.selected_entry = None if self.selected_entry is entry else entry
+        self.update_selection_controls()
+        for card in self.cards.values():
+            card.refresh()
+
+    def update_selection_controls(self):
+        selected = self.selected_entry is not None
+        self.start_button.configure(
+            text="Prepare selected" if selected else "Prepare datasets"
+        )
+        self.clear_selection_button.configure(
+            state="normal" if selected and not self.running else "disabled"
+        )
 
     def drop(self, event):
         self.add_files([Path(p) for p in self.tk.splitlist(event.data)])
@@ -457,6 +543,8 @@ class CleanIqApp(TkinterDnD.Tk):
 
     def remove(self, entry):
         if not self.running:
+            if self.selected_entry is entry:
+                self.selected_entry = None
             self.cards.pop(id(entry)).destroy()
             self.entries.remove(entry)
             self.reflow()
@@ -506,7 +594,21 @@ class CleanIqApp(TkinterDnD.Tk):
             include_excel=self.excel.get(),
             excel_enable_filters=self.excel.get() and self.excel_filters.get(),
             include_powerbi_manifest=self.powerbi_manifest.get(),
+            exclude_rows_min_issues=None,
+            exclude_rows_columns=[],
         )
+        if self.exclude_rows.get():
+            minimum = self.exclude_min_fields.get().strip()
+            if not minimum.isdecimal() or int(minimum) < 1:
+                raise ValueError(
+                    "Enter a positive whole number for minimum problem fields."
+                )
+            config["export"]["exclude_rows_min_issues"] = int(minimum)
+            config["export"]["exclude_rows_columns"] = [
+                name.strip()
+                for name in self.exclude_columns.get().split(",")
+                if name.strip()
+            ]
         sheet = self.sheet.get().strip()
         config.setdefault("load", {})["sheet_name"] = (
             int(sheet) if sheet.isdigit() else sheet
@@ -516,23 +618,36 @@ class CleanIqApp(TkinterDnD.Tk):
     def start(self):
         if self.running:
             return
-        pending = [e for e in self.entries if e.status == "Queued"]
+        pending = (
+            [self.selected_entry]
+            if self.selected_entry
+            else [e for e in self.entries if e.status == "Queued"]
+        )
+        if not pending and len(self.entries) == 1:
+            pending = self.entries.copy()
         if not pending:
             messagebox.showinfo(
-                "Add a dataset", "Choose a file before preparing datasets."
+                "Choose a dataset",
+                "Select a dataset to prepare again."
+                if self.entries
+                else "Choose a file before preparing datasets.",
             )
             return
         if not self.csv.get() and not self.excel.get():
             messagebox.showerror("Output format", "Select CSV, Excel, or both.")
             return
-        config = self.config_snapshot()
         output = Path(self.output.get()).expanduser().resolve()
         try:
+            config = self.config_snapshot()
             output.mkdir(parents=True, exist_ok=True)
+        except ValueError as exc:
+            messagebox.showerror("Preparation settings", str(exc))
+            return
         except OSError as exc:
             messagebox.showerror("Output folder", str(exc))
             return
         self.running = True
+        self.update_selection_controls()
         self.cancel.clear()
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
@@ -602,6 +717,7 @@ class CleanIqApp(TkinterDnD.Tk):
                 entry, value = payload
                 if event == "result" and value.success:
                     entry.result = value
+                    entry.error = ""
                     entry.status = "Review needed" if value.review_rows else "Prepared"
                 else:
                     entry.error = value.error_message if event == "result" else value
@@ -609,6 +725,7 @@ class CleanIqApp(TkinterDnD.Tk):
                 self.cards[id(entry)].refresh()
             elif event == "finished":
                 self.running = False
+                self.update_selection_controls()
                 self.start_button.configure(state="normal")
                 self.stop_button.configure(state="disabled")
                 for card in self.cards.values():
@@ -664,8 +781,8 @@ class CleanIqApp(TkinterDnD.Tk):
             pady=(4, 14)
         )
         for label, attr in (
-            ("Complete CSV", "cleaned_csv_path"),
-            ("Complete Excel", "cleaned_excel_path"),
+            ("Cleaned CSV", "cleaned_csv_path"),
+            ("Cleaned Excel", "cleaned_excel_path"),
             ("Accepted CSV", "strict_csv_path"),
             ("Accepted Excel", "strict_excel_path"),
             ("Review CSV", "review_csv_path"),

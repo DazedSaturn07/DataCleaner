@@ -70,6 +70,7 @@ class CleaningResult:
     review_rows: int = 0
     columns_added: int = 0
     audit_json_path: Optional[Path] = None
+    excluded_rows: int = 0
 
 
 # ============================================================================
@@ -106,9 +107,12 @@ class HybridCleaner:
         # Initialize components
         self.profiler = DataProfiler()
         rule_config = dict(self.config.get("rules", {}))
-        rule_config["preserve_columns"] = self.config.get("export", {}).get(
-            "required_columns", []
-        )
+        export_config = self.config.get("export", {})
+        rule_config["preserve_columns"] = export_config.get("required_columns", [])
+        if export_config.get("exclude_rows_min_issues") is not None:
+            rule_config["preserve_columns"] = rule_config[
+                "preserve_columns"
+            ] + export_config.get("exclude_rows_columns", [])
         self.rule_engine = RuleEngine(rule_config)
         self._ml_cleaner = None
         self._dl_detector = None
@@ -260,6 +264,17 @@ class HybridCleaner:
                             f"{col}: estimated_value"
                         )
             export_results = self.export_manager.export(cleaned_df, output_base)
+            excluded_rows = export_results["excluded_row_count"]
+            if excluded_rows:
+                self.all_actions.append(
+                    CleaningAction(
+                        operation_id="exclude_rows_from_export",
+                        column=None,
+                        category="row_cleaning",
+                        description="Excluded rows with the configured number of unresolved problem fields from the cleaned export",
+                        rows_affected=excluded_rows,
+                    )
+                )
 
             # Generate report
             report_path = None
@@ -290,6 +305,7 @@ class HybridCleaner:
                         if isinstance(path, Path)
                     },
                     review_reasons=self.export_manager.review_reasons,
+                    excluded_rows=excluded_rows,
                 )
 
             audit_json = self.output_dir / f"{final_output_name}_report.json"
@@ -318,6 +334,7 @@ class HybridCleaner:
                 powerbi_manifest_path=export_results.get("manifest"),
                 accepted_rows=export_results["strict_row_count"],
                 review_rows=export_results["review_row_count"],
+                excluded_rows=excluded_rows,
                 values_imputed=sum(self.imputed_counts.values()),
                 anomalies_flagged=self.deep_anomalies_flagged,
                 validation_issues=self.validation_result.total_issues

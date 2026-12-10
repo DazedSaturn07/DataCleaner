@@ -57,8 +57,17 @@ def validate_config(config):
             )
     for section, fields in (
         (config, ("sort_by", "derive_date_parts")),
-        (config.get("export", {}), ("required_columns", "key_columns")),
+        (
+            config.get("export", {}),
+            ("required_columns", "key_columns", "exclude_rows_columns"),
+        ),
     ):
         for field in fields:
             if not isinstance(section.get(field, []), list):
                 raise ValueError(f"{field} must be a list of columns")
+    export = config.get("export", {})
+    threshold = export.get("exclude_rows_min_issues")
+    if threshold is not None and (type(threshold) is not int or threshold < 1):
+        raise ValueError(
+            "Row exclusion requires a positive whole number of problem fields"
+        )

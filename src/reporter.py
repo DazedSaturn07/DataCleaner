@@ -98,11 +98,17 @@ HTML_TEMPLATE = """
         {% endif %}
     </dl>
     {% if before.rows != after.rows %}
-    <p>Input and output differ by {{ (before.rows - after.rows)|countfmt }} rows. See the audit below.</p>
+    <p>Preparation changed the row count by {{ (after.rows - before.rows)|countfmt }}. See the audit below.</p>
+    {% endif %}
+    {% if excluded_rows %}
+    <p class="note"><strong>{{ excluded_rows|countfmt }} {{ "row" if excluded_rows == 1 else "rows" }} excluded</strong> by the selected rule.
+        The cleaned export contains {{ (after.rows - excluded_rows)|countfmt }} rows.
+        {% if "review_csv" in files or "review_excel" in files %}Excluded rows are included in the review export.{% endif %}
+    </p>
     {% endif %}
     {% if review_rows %}
     <p class="note">{% if "review_csv" in files or "review_excel" in files %}Inspect the review export before using these rows.
-        {% else %}The prepared dataset includes these rows. Select accepted and review partitions to export them separately.{% endif %}</p>
+        {% else %}To save the rows flagged for review separately, select accepted and review partitions when preparing the file.{% endif %}</p>
     {% endif %}
 </section>
 {% if review_reasons %}
@@ -257,6 +263,7 @@ class ReportGenerator:
         pipeline_safety: Optional[Any] = None,
         export_files: Optional[Dict[str, Path]] = None,
         review_reasons: Optional[Dict[str, int]] = None,
+        excluded_rows: int = 0,
     ) -> Optional[Path]:
         """
         Generate selected cleaning report formats.
@@ -314,6 +321,7 @@ class ReportGenerator:
                 review_rows,
                 load_diagnostics,
                 pipeline_safety,
+                excluded_rows=excluded_rows,
             )
             self.logger.info(f"  TXT report: {txt_path}")
             files["txt_report"] = txt_path
@@ -335,6 +343,7 @@ class ReportGenerator:
                 pipeline_safety,
                 export_files=export_files,
                 review_reasons=review_reasons,
+                excluded_rows=excluded_rows,
             )
             self.logger.info(f"  JSON report: {json_path}")
             files["json_report"] = json_path
@@ -354,6 +363,7 @@ class ReportGenerator:
                 pipeline_safety,
                 files,
                 review_reasons,
+                excluded_rows,
             )
             self.logger.info(f"  HTML report: {html_path}")
 
@@ -443,6 +453,7 @@ class ReportGenerator:
         review_rows: Optional[int] = None,
         load_diagnostics: Optional[Any] = None,
         pipeline_safety: Optional[Any] = None,
+        excluded_rows: int = 0,
     ):
         """Generate plain text report."""
         audit_summary = self._build_audit_summary(actions)
@@ -474,6 +485,11 @@ class ReportGenerator:
         if strict_rows is not None:
             lines.append(f"  Strict Output Rows: {strict_rows:,}")
             lines.append(f"  Review Output Rows: {review_rows:,}")
+        if excluded_rows:
+            lines.append(f"  Excluded From Cleaned Export: {excluded_rows:,}")
+            lines.append(
+                f"  Cleaned Export Rows: {cleaned_profile.rows - excluded_rows:,}"
+            )
         lines.append(
             f"  Columns: {original_profile.columns} -> {cleaned_profile.columns}"
         )
@@ -613,6 +629,7 @@ class ReportGenerator:
         pipeline_safety,
         files,
         review_reasons,
+        excluded_rows,
     ):
         environment = Environment(autoescape=True)
         environment.filters["countfmt"] = lambda value: (
@@ -643,6 +660,7 @@ class ReportGenerator:
             "invalid_phone": "Invalid phone",
             "invalid_boolean": "Invalid true/false value",
             "estimated_value": "Estimated value",
+            "missing_or_error_marker": "Missing or error marker",
         }
         reasons = []
         for key, count in list((review_reasons or {}).items())[:8]:
@@ -661,6 +679,7 @@ class ReportGenerator:
             processing_time=processing_time,
             strict_rows=strict_rows,
             review_rows=review_rows,
+            excluded_rows=excluded_rows,
             review_reasons=reasons,
             files=files,
             file_links=[
@@ -700,6 +719,7 @@ class ReportGenerator:
         pipeline_safety: Optional[Any] = None,
         export_files: Optional[Dict[str, Path]] = None,
         review_reasons: Optional[Dict[str, int]] = None,
+        excluded_rows: int = 0,
     ):
         """Generate JSON report for SaaS integration."""
         audit_summary = self._build_audit_summary(actions)
@@ -762,10 +782,13 @@ class ReportGenerator:
                 "estimated_values": sum((imputed_columns or {}).values()),
                 "strict_rows": strict_rows,
                 "review_rows": review_rows,
+                "excluded_rows": excluded_rows,
+                "cleaned_export_rows": cleaned_profile.rows - excluded_rows,
             },
             "metric_definitions": {
                 "rows_cleaned": "Legacy name for the count of rows removed.",
                 "values_fixed": "Legacy sum of affected rows across applied operations, including formatting. Rows may repeat.",
+                "review_rows": "Includes rows excluded from the cleaned export by the row exclusion rule.",
             },
             "exported_files": {
                 key: path.name for key, path in (export_files or {}).items()

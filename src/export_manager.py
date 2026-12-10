@@ -32,6 +32,17 @@ class ExportManager:
         # Work by position so repeated source indexes cannot multiply exported rows.
         table = df.reset_index(drop=True)
         time_columns = set(df.attrs.get("cleaniq_time_columns", []))
+        minimum_issues = self.config.get("exclude_rows_min_issues")
+        exclusion_columns = (
+            {
+                normalize_header(col)
+                for col in self.config.get("exclude_rows_columns", [])
+            }
+            if minimum_issues is not None
+            else set()
+        )
+        if missing := exclusion_columns - set(table.columns):
+            raise ValueError(f"Row exclusion columns are absent: {sorted(missing)}")
         reasons = [[] for _ in range(len(table))]
 
         def mark(mask, reason):
@@ -46,12 +57,27 @@ class ExportManager:
             spec = self.column_types.get(col, {})
             spec = {"type": spec} if isinstance(spec, str) else spec
             target = spec.get("type", classify_majority_type(series)["target_type"])
-            if col in required or (
-                self.config.get("strict_remove_unresolved_null_rows", True)
-                and col not in time_columns
-                and target not in {"free_text", "unknown"}
+            check_for_exclusion = minimum_issues is not None and (
+                not exclusion_columns or col in exclusion_columns
+            )
+            if (
+                col in required
+                or (check_for_exclusion and col not in time_columns)
+                or (
+                    self.config.get("strict_remove_unresolved_null_rows", True)
+                    and col not in time_columns
+                    and target not in {"free_text", "unknown"}
+                )
             ):
                 mark(series.isna(), f"{col}: unresolved_null")
+            if check_for_exclusion:
+                markers = series.map(
+                    lambda value: (
+                        isinstance(value, str)
+                        and value.strip().upper() in {"", "ERROR", "UNKNOWN"}
+                    )
+                )
+                mark(markers, f"{col}: missing_or_error_marker")
             if target in {"numeric", "integer"}:
                 decimal = spec.get(
                     "decimal_separator", self.config.get("decimal_separator", ".")
@@ -110,6 +136,13 @@ class ExportManager:
                 mark(series.notna() & ~valid, f"{col}: invalid_boolean")
             if col.startswith("recovered_field_"):
                 mark(series.notna(), f"{col}: recovered_extra_field")
+        self.exclusion_mask = np.zeros(len(table), dtype=bool)
+        if minimum_issues is not None:
+            for pos, issues in enumerate(reasons):
+                affected_fields = {issue.rpartition(": ")[0] for issue in issues}
+                if exclusion_columns:
+                    affected_fields &= exclusion_columns
+                self.exclusion_mask[pos] = len(affected_fields) >= minimum_issues
         keys = [normalize_header(c) for c in self.config.get("key_columns", [])]
         if keys:
             if set(keys) - set(table.columns):
@@ -127,7 +160,14 @@ class ExportManager:
         )
         if self.config.get("add_review_metadata", True):
             for name, values in (
-                ("cleaniq_review_status", "review_required"),
+                (
+                    "cleaniq_review_status",
+                    np.where(
+                        self.exclusion_mask[review.index],
+                        "excluded_from_cleaned",
+                        "review_required",
+                    ),
+                ),
                 (
                     "cleaniq_review_issues",
                     ["; ".join(dict.fromkeys(reasons[pos])) for pos in review.index],
@@ -188,9 +228,16 @@ class ExportManager:
             "excel_enable_filters": self.config.get("excel_enable_filters", False),
         }
         strict, review = self.generate_dual_outputs(df)
-        results = {"strict_row_count": len(strict), "review_row_count": len(review)}
-        # The full cleaned table is always available; partitions never discard records.
-        results["csv"], results["excel"] = save_dataset(df, output_base, **options)
+        excluded = int(self.exclusion_mask.sum())
+        cleaned_export = df.iloc[~self.exclusion_mask] if excluded else df
+        results = {
+            "strict_row_count": len(strict),
+            "review_row_count": len(review),
+            "excluded_row_count": excluded,
+        }
+        results["csv"], results["excel"] = save_dataset(
+            cleaned_export, output_base, **options
+        )
         if mode == "both":
             results["strict_csv"], results["strict_excel"] = save_dataset(
                 strict, output_base.with_name(output_base.name + "_accepted"), **options
@@ -204,6 +251,8 @@ class ExportManager:
             "rows": len(df),
             "accepted_rows": len(strict),
             "review_rows": len(review),
+            "cleaned_export_rows": len(cleaned_export),
+            "excluded_rows": excluded,
             "files": {
                 key: str(value)
                 for key, value in results.items()
@@ -217,6 +266,10 @@ class ExportManager:
                 "CSV does not carry types. Apply the suggested types in Power Query and reconcile totals.",
             ],
         }
+        if excluded:
+            manifest["notes"].append(
+                "Excluded rows are omitted from the cleaned export and counted in review."
+            )
         for col in df.columns:
             series = df[col]
             target = classify_majority_type(series)["target_type"]
@@ -247,7 +300,7 @@ class ExportManager:
                     "name": str(col),
                     "dtype": str(series.dtype),
                     "suggested_power_query_type": suggested,
-                    "null_count": int(series.isna().sum()),
+                    "null_count": int(cleaned_export[col].isna().sum()),
                 }
             )
         path = output_base.with_name(output_base.name + "_powerbi.json")

@@ -1,7 +1,55 @@
+import json
+
 import pandas as pd
+
+from src.cleaner import HybridCleaner
 import pytest
 
 from src.export_manager import ExportManager
+
+
+def test_row_exclusion_counts_distinct_selected_fields(tmp_path):
+    source = tmp_path / "sales.csv"
+    source.write_text(
+        "id,transaction_date,payment_method,total_spent\n"
+        "001,ERROR,Cash,12\n"
+        "002,ERROR,unknown,12\n"
+        "003,2024-01-03,,12\n"
+        "004,2024-01-04,Cash,ERROR\n"
+        "005,2024-01-05,Cash,12\n"
+        "006,2024-01-06,Cash,12\n",
+        encoding="utf-8",
+    )
+    result = HybridCleaner(
+        {
+            "export": {
+                "exclude_rows_min_issues": 2,
+                "exclude_rows_columns": ["Transaction Date", "Payment Method"],
+            },
+            "report_formats": ["html", "json"],
+        },
+        tmp_path / "out",
+    ).clean_file(str(source))
+    assert result.success, result.error_message
+    assert result.excluded_rows == 1
+    cleaned = pd.read_csv(result.cleaned_csv_path, dtype={"id": str})
+    review = pd.read_csv(result.review_csv_path, dtype={"id": str})
+    assert cleaned["id"].tolist() == ["001", "003", "004", "005", "006"]
+    assert (
+        review.loc[review["id"] == "002", "cleaniq_review_status"].item()
+        == "excluded_from_cleaned"
+    )
+    assert (
+        review.loc[review["id"] == "001", "cleaniq_review_status"].item()
+        == "review_required"
+    )
+    audit = json.loads(result.audit_json_path.read_text(encoding="utf-8"))
+    manifest = json.loads(result.powerbi_manifest_path.read_text(encoding="utf-8"))
+    assert audit["summary"]["excluded_rows"] == manifest["excluded_rows"] == 1
+    assert (
+        audit["summary"]["cleaned_export_rows"] == manifest["cleaned_export_rows"] == 5
+    )
+    assert "1 row excluded" in result.report_path.read_text(encoding="utf-8")
 
 
 def test_review_output_has_issue_metadata_for_majority_email_column():
